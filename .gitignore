@@ -6,3 +6,7 @@ __pycache__/
 .env
 *.log
 .DS_Store
+
+# Claude Code: machine-specific (absolute paths, local worktrees)
+.claude/worktrees/
+.claude/launch.json
