@@ -10,6 +10,15 @@ A local LTI 1.3 tool tester for Blackboard Learn. Receives and inspects LTI laun
 - Shows your ngrok public URL for registering in the Developer Portal
 - Exposes your tool's own JWKS endpoint at `/jwks` (for Deep Linking response signing)
 
+## Security model
+
+- **The dashboard is local only.** The management API (`/api/...`, except the LTI endpoints) answers only a direct loopback client, with no proxy or ngrok forwarding headers, and a `Host` of `localhost` or `127.0.0.1`. Open the dashboard at **`http://localhost:8080`**. A dashboard served from elsewhere (GitHub Pages is an allowed browser origin) can still call the API, but only from the same machine, on `localhost:8080`.
+- **Launch tokens travel in the URL fragment.** After a launch the tester redirects to `/static/tool.html?launch=<id>#t=<token>`. A fragment never reaches server logs, Referer headers or ngrok. The server keeps only a SHA-256 hash of the token. A token is valid for **2 hours**. Callers other than the local dashboard send it as the `X-Launch-Token` header.
+- **Instructor-only routes check context roles only.** Institution and system roles never count. A route that needs an instructor accepts `Instructor`, `Administrator` or `TeachingAssistant` from the course context (1.3 membership claims, or the 1.1 `roles` parameter). The local dashboard is exempt.
+- **The Application Key is required for 1.3 launches.** Set **Client ID** (the Application Key from the Developer Portal) in Settings. Without it, every 1.3 launch fails validation with "Application Key (client_id) is not configured".
+- **Service URLs come only from launch claims.** The AGS line item and line item lists come from the launch's AGS claim. A requested line item must be the claim's own `lineitem`, its `lineitems` URL, or one direct child of `lineitems`. The NRPS memberships URL comes from the NRPS claim, and follow-up pages must stay on its origin. Anything else answers 403 or 400.
+- **`/oidc-login` is rate limited.** 30 requests per minute per client address. The 31st answers `429`. The alias `/login` is limited the same way.
+
 ## Prerequisites
 
 - Python 3.8+
@@ -53,7 +62,7 @@ After saving, copy your **Client ID**.
 
 ### Step 3 — Configure this tool
 Open the dashboard → Settings. Enter:
-- **Client ID** — from the Developer Portal
+- **Client ID** (the Application Key) — from the Developer Portal. Required for 1.3 launches
 - **OIDC Auth URL** — `https://developer.blackboard.com/api/v1/gateway/oidcauth`
 - **Blackboard JWKS URL** — `https://developer.blackboard.com/api/v1/management/applications/keys`
 
@@ -94,7 +103,23 @@ Open **Settings → LTI 1.1** in the tester for the values to enter in Learn (Ad
 
 Launches are verified with OAuth 1.0a HMAC-SHA1 (the signed URL is `PUBLIC_BACKEND_URL` + path, with the request URL as fallback; timestamp within ±300 s; nonces are single-use) and appear on the Launches page tagged **1.1**, with a "signature verified" or "failed: reason" banner. `ContentItemSelectionRequest` launches are recorded but not implemented.
 
-For migration, a 1.3 launch that carries the `lti1p1` claim shows its `user_id`, `oauth_consumer_key`, a valid/invalid check of `oauth_consumer_key_sign` (using the configured 1.1 secret) and the `target_link_uri`. A migrated link's `target_link_uri` is the old `/lti11/launch` URL; the 1.3 flow handles it normally.
+For migration, a 1.3 launch that carries the `lti1p1` claim shows its `oauth_consumer_key`, a valid/invalid check of `oauth_consumer_key_sign` (using the configured 1.1 secret) and the `target_link_uri`. The claim does not carry the old 1.1 `user_id`. The 1.3 `sub` is the Learn user UUID, and it equals the old 1.1 `user_id` only if the 1.1 tool sent UUIDs. Verified live on 2026-12-03 (instructor and Student 2 launches, signature valid). A migrated link's `target_link_uri` is the old `/lti11/launch` URL; the 1.3 flow handles it normally.
+
+## Dependencies
+
+Pinned in `requirements.txt`:
+
+| Package | Version |
+|---|---|
+| fastapi | 0.116.1 |
+| starlette | `>=0.47.2,<0.48` |
+| uvicorn[standard] | 0.29.0 |
+| PyJWT[crypto] | 2.15.1 |
+| cryptography | 44.0.3 |
+| httpx | 0.27.0 |
+| python-multipart | 0.0.20 |
+
+Python 3.8 or later. `start.sh` installs these into `venv/`.
 
 ## Stopping the server
 
