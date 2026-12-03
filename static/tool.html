@@ -276,11 +276,22 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', system-u
 var launchId = null;
 var launchData = null;
 var dlContentType = 'ltiResourceLink';
-var BACKEND_URL = 'http://localhost:8080'; // overridden by ?backend= param below
+var launchToken = null;
+// The backend is this page's own origin when served by the tool (ngrok or localhost), else localhost.
+// It is never taken from the URL: the launch token is sent to it.
+var BACKEND_URL = (/^https?:$/.test(window.location.protocol) && window.location.hostname !== 'daveyherrera.github.io')
+  ? window.location.origin : 'http://localhost:8080';
+
+function backendAllowed(u) {
+  u = String(u || '').replace(/\/$/, '');
+  return u === window.location.origin || u === 'http://localhost:8080' || u === 'http://127.0.0.1:8080';
+}
 
 function apiFetch(url, opts) {
   opts = opts || {};
-  opts.headers = Object.assign({ 'ngrok-skip-browser-warning': 'true' }, opts.headers || {});
+  var h = { 'ngrok-skip-browser-warning': 'true' };
+  if (launchToken) h['X-Launch-Token'] = launchToken;
+  opts.headers = Object.assign(h, opts.headers || {});
   return fetch(url, opts);
 }
 
@@ -290,13 +301,22 @@ window.addEventListener('DOMContentLoaded', function() {
   var params = new URLSearchParams(window.location.search);
   launchId = params.get('launch');
   var hasError = params.get('error');
-  // Priority: ?backend= from server redirect > saved manual entry > localhost
-  if (params.get('backend')) {
-    BACKEND_URL = params.get('backend').replace(/\/$/, '');
-    localStorage.setItem('lti_tool_backend_url', BACKEND_URL);
-  } else if (localStorage.getItem('lti_tool_backend_url')) {
-    BACKEND_URL = localStorage.getItem('lti_tool_backend_url');
+  // Launch credential: arrives in the URL fragment (#t=...), is kept for this tab only and removed from the address bar
+  var hm = /(?:^#|&)t=([^&]+)/.exec(window.location.hash || '');
+  try {
+    if (hm) {
+      launchToken = decodeURIComponent(hm[1]);
+      sessionStorage.setItem('lti_launch_token_' + launchId, launchToken);
+    } else if (launchId) {
+      launchToken = sessionStorage.getItem('lti_launch_token_' + launchId);
+    }
+  } catch (e) { if (hm) launchToken = decodeURIComponent(hm[1]); }
+  if (hm && window.history && history.replaceState) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
   }
+  // A manually entered backend is only honoured if it is on the allow-list
+  var savedBackend = localStorage.getItem('lti_tool_backend_url');
+  if (savedBackend && backendAllowed(savedBackend)) BACKEND_URL = savedBackend.replace(/\/$/, '');
 
   if (!launchId) {
     document.getElementById('main').innerHTML = '<div class="empty-state">No launch ID in URL. Launch this tool from within Blackboard Learn.</div>';
@@ -340,9 +360,9 @@ function showConnectionError() {
     '<div style="max-width:480px;margin:40px auto;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:24px">'
     + '<div style="font-size:15px;font-weight:700;margin-bottom:6px">⚠ Cannot reach backend</div>'
     + '<div style="font-size:12px;color:var(--muted);margin-bottom:16px">Trying: <code style="color:var(--accent)">' + esc(BACKEND_URL) + '</code></div>'
-    + '<div style="font-size:12px;color:var(--dim);margin-bottom:16px">Make sure <code>./start.sh</code> is running on your machine. If you are testing from a different device, enter your ngrok URL below.</div>'
+    + '<div style="font-size:12px;color:var(--dim);margin-bottom:16px">Make sure <code>./start.sh</code> is running on your machine. Only http://localhost:8080, http://127.0.0.1:8080 or this page\'s own origin are accepted here.</div>'
     + '<div style="display:flex;gap:8px">'
-    + '<input id="manual-backend" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px;font-family:inherit" placeholder="https://your-domain.ngrok-free.app" value="' + esc(saved) + '">'
+    + '<input id="manual-backend" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px;font-family:inherit" placeholder="http://localhost:8080" value="' + esc(saved) + '">'
     + '<button class="btn btn-primary" onclick="applyManualBackend()">Connect</button>'
     + '</div>'
     + '</div>';
@@ -351,6 +371,7 @@ function showConnectionError() {
 function applyManualBackend() {
   var val = (document.getElementById('manual-backend').value || '').trim().replace(/\/$/, '');
   if (!val) return;
+  if (!backendAllowed(val)) { showToast('Only http://localhost:8080, http://127.0.0.1:8080 or this page\'s own origin are allowed'); return; }
   BACKEND_URL = val;
   localStorage.setItem('lti_tool_backend_url', val);
   document.getElementById('main').innerHTML = '<div class="empty-state">Connecting…</div>';
@@ -359,7 +380,7 @@ function applyManualBackend() {
 }
 
 function loadLaunch(id) {
-  apiFetch(BACKEND_URL + '/api/launches/' + id)
+  apiFetch(BACKEND_URL + '/api/launches/' + encodeURIComponent(id))
     .then(function(r) { if (!r.ok) throw new Error(r.status); return r.json(); })
     .then(function(data) {
       launchData = data;
@@ -374,6 +395,7 @@ function loadLaunch(id) {
 
 function renderTool() {
   var d = launchData;
+  if (d.version === '1.1') { renderTool11(); return; }
   var payload = d.payload || {};
   var msgType = payload['https://purl.imsglobal.org/spec/lti/claim/message_type'] || '';
   var isDl = msgType === 'LtiDeepLinkingRequest';
@@ -387,6 +409,11 @@ function renderTool() {
   });
   var hasAgs = !!payload['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint'];
   var hasNrps = !!payload['https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice'];
+  // The server only lets instructors/admins/TAs fetch rosters or send deep-link responses
+  var isPriv = (payload['https://purl.imsglobal.org/spec/lti/claim/roles'] || []).some(function(r) {
+    return r === 'Instructor' || r === 'Administrator'
+      || /^http:\/\/purl\.imsglobal\.org\/vocab\/lis\/v2\/membership(?:#(?:Instructor|Administrator)|\/(?:Instructor|Administrator)#[A-Za-z]+)$/.test(String(r));
+  });
 
   var isRl = msgType === 'LtiResourceLinkRequest';
   var rl = payload['https://purl.imsglobal.org/spec/lti/claim/resource_link'] || {};
@@ -399,9 +426,9 @@ function renderTool() {
   html += '<div class="launch-banner">';
   html += '<div class="launch-banner-title">Current Launch</div>';
   html += '<div class="launch-meta">';
-  html += metaItem('User', (givenName + ' ' + familyName).trim() || payload.sub || '—');
-  html += metaItem('Email', userEmail || '—');
-  html += metaItem('Course', (context.title || context.label || '—') + (context.label && context.label !== context.title ? ' <span style="opacity:.6;font-size:11px">(' + esc(context.label) + ')</span>' : ''));
+  html += metaItem('User', esc((givenName + ' ' + familyName).trim() || payload.sub || '—'));
+  html += metaItem('Email', esc(userEmail || '—'));
+  html += metaItem('Course', esc(context.title || context.label || '—') + (context.label && context.label !== context.title ? ' <span style="opacity:.6;font-size:11px">(' + esc(context.label) + ')</span>' : ''));
   html += metaItem('Launch Type', isDl
     ? '<span class="badge badge-dl">Deep Linking</span>'
     : isRl
@@ -455,6 +482,35 @@ function renderTool() {
     html += '</div></div>';
   }
 
+  // Target Link URI + LTI 1.1 migration claim (shown whenever present)
+  var l11 = d.lti1p1 || null;
+  if (targetLinkUri || l11) {
+    html += '<div class="card" style="margin-bottom:16px">';
+    html += '<div class="card-header"><div class="card-icon">🔀</div><div><div class="card-title">' + (l11 ? 'LTI 1.1 Migration' : 'Target Link URI') + '</div><div class="card-subtitle">' + (l11 ? 'The lti1p1 claim sent by Blackboard for a migrated link' : 'Where this link points') + '</div></div></div>';
+    html += '<div class="card-body">';
+    if (l11) {
+      var sv = l11.sign_valid;
+      html += '<div class="' + (sv === true ? 'result-box result-ok' : 'result-box result-err') + '" style="margin-bottom:10px"><strong>oauth_consumer_key_sign: '
+        + (sv === true ? '✓ valid' : sv === false ? '✗ invalid' : 'not checked') + '</strong>'
+        + (l11.sign_note ? '<br>' + esc(l11.sign_note) : '') + '</div>';
+    }
+    html += '<table style="width:100%;border-collapse:collapse;font-size:12px">';
+    var mrows = [['Target Link URI', targetLinkUri || '—']];
+    if (l11) {
+      mrows.push(['user_id (1.1)', l11.user_id || '—']);
+      mrows.push(['oauth_consumer_key', l11.oauth_consumer_key || '—']);
+      mrows.push(['Key matches configured 1.1 key', l11.key_matches_config ? 'yes' : 'no']);
+      mrows.push(['oauth_consumer_key_sign', l11.oauth_consumer_key_sign || '—']);
+      if (l11.resource_link_id) mrows.push(['resource_link_id (1.1)', l11.resource_link_id]);
+      if (l11.context_id) mrows.push(['context_id (1.1)', l11.context_id]);
+    }
+    mrows.forEach(function(row) {
+      html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)"><td style="padding:7px 0;color:var(--muted);width:38%;white-space:nowrap">' + esc(row[0]) + '</td>';
+      html += '<td style="padding:7px 0 7px 12px;color:var(--bright);word-break:break-all;font-family:monospace;font-size:11px">' + esc(String(row[1])) + '</td></tr>';
+    });
+    html += '</table></div></div>';
+  }
+
   // Action grid
   html += '<div class="action-grid">';
 
@@ -488,7 +544,9 @@ function renderTool() {
   // NRPS card
   html += '<div class="card">';
   html += '<div class="card-header"><div class="card-icon">👥</div><div><div class="card-title">Fetch Roster (NRPS)</div><div class="card-subtitle">Names & Role Provisioning Service</div></div></div>';
-  if (hasNrps) {
+  if (hasNrps && !isPriv) {
+    html += '<div class="card-unavail">Fetching the roster needs an Instructor, Administrator or Teaching Assistant role.</div>';
+  } else if (hasNrps) {
     html += '<div class="card-body">';
     html += '<div class="form-row"><label>Role filter (optional)</label><select id="nrps-role"><option value="">All roles</option>';
     ['Instructor','Learner','Administrator','ContentDeveloper','Mentor'].forEach(function(r){
@@ -506,7 +564,11 @@ function renderTool() {
   html += '</div>';
 
   // Deep Link card (full width if DL launch)
-  if (isDl) {
+  if (isDl && !isPriv) {
+    html += '</div>'; // close grid
+    html += '<div class="card" style="margin-bottom:20px"><div class="card-header"><div class="card-icon">🔗</div><div><div class="card-title">Send Deep Link Response</div></div></div><div class="card-unavail">Sending a deep link response needs an Instructor, Administrator or Teaching Assistant role.</div></div>';
+    isDl = false;
+  } else if (isDl) {
     html += '</div>'; // close grid
     html += '<div class="card" style="margin-bottom:20px">';
     html += '<div class="card-header"><div class="card-icon">🔗</div><div><div class="card-title">Send Deep Link Response</div><div class="card-subtitle">Build content items and return them to Blackboard</div></div></div>';
@@ -573,6 +635,47 @@ function renderTool() {
   if (isDl) renderDlFields();
 }
 
+function renderTool11() {
+  var d = launchData;
+  var h = d.highlighted || {};
+  var params = d.params || {};
+  var html = '';
+  html += '<div class="launch-banner">';
+  html += '<div class="launch-banner-title">Current Launch</div>';
+  html += '<div class="launch-meta">';
+  html += metaItem('Protocol', '<span class="badge badge-dl" style="background:rgba(245,158,11,0.18);color:#fbbf24">LTI 1.1 launch</span>');
+  html += metaItem('User', esc(h.lis_person_name_full || ((h.lis_person_name_given || '') + ' ' + (h.lis_person_name_family || '')).trim() || h.user_id || '—'));
+  html += metaItem('Course', esc(h.context_title || h.context_label || h.context_id || '—'));
+  html += metaItem('Message Type', esc(d.message_type || '—'));
+  html += metaItem('Signature', d.valid ? '<span class="badge badge-valid">✓ verified</span>' : '<span class="badge badge-invalid">✗ failed</span>');
+  html += '</div>';
+  if (d.valid) {
+    html += '<div class="result-box result-ok" style="margin-top:10px"><strong>✓ OAuth 1.0a signature verified</strong>'
+      + (d.signed_url ? '<br>Signed URL: <code>' + esc(d.signed_url) + '</code>' : '') + '</div>';
+  } else {
+    html += '<div class="error-msg" style="padding:10px 14px"><div style="font-weight:700;margin-bottom:4px">⚠ Signature verification failed: ' + esc(d.validation_error || 'unknown') + '</div>'
+      + ((d.tried_urls || []).length ? '<div style="margin-top:6px;font-size:11px;opacity:0.9">URLs tried: ' + d.tried_urls.map(function(u){return '<code>' + esc(u) + '</code>';}).join(', ') + '</div>' : '')
+      + '</div>';
+  }
+  if (d.note) html += '<div class="error-msg" style="padding:10px 14px;margin-top:8px">' + esc(d.note) + '</div>';
+  html += '</div>';
+
+  function table(title, sub, obj) {
+    var keys = Object.keys(obj);
+    var t = '<div class="card" style="margin-bottom:16px"><div class="card-header"><div class="card-icon">🔑</div><div><div class="card-title">' + esc(title) + '</div><div class="card-subtitle">' + esc(sub) + '</div></div></div><div class="card-body">';
+    if (!keys.length) return t + '<div style="color:var(--dim);font-size:12px">None</div></div></div>';
+    t += '<table style="width:100%;border-collapse:collapse;font-size:12px">';
+    keys.forEach(function(k) {
+      t += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)"><td style="padding:6px 0;color:var(--muted);font-family:monospace;font-size:11px;width:38%">' + esc(k) + '</td>';
+      t += '<td style="padding:6px 0 6px 12px;color:var(--bright);font-family:monospace;font-size:11px;word-break:break-all">' + esc(String(obj[k])) + '</td></tr>';
+    });
+    return t + '</table></div></div>';
+  }
+  html += table('Key Fields', 'user_id, roles, context, resource link, lis_person_*, custom_*, ext_*', h);
+  html += table('All POST Parameters', 'Everything Blackboard sent, except oauth_signature', params);
+  document.getElementById('main').innerHTML = html;
+}
+
 function getLtiErrorHint(errorMsg, payload) {
   payload = payload || {};
   var aud = payload.aud ? (Array.isArray(payload.aud) ? payload.aud[0] : payload.aud) : null;
@@ -584,7 +687,7 @@ function getLtiErrorHint(errorMsg, payload) {
     },
     {
       match: /cannot fetch.*jwks|check jwks url/i,
-      what: 'The backend could not reach Blackboard\'s public key endpoint to verify the JWT signature. The payload is shown unverified.',
+      what: 'The backend could not reach Blackboard\'s public key endpoint to verify the JWT signature. No claims are shown because the signature could not be verified.',
       fix: 'Check internet connectivity from the machine running <code>./start.sh</code>. The JWKS URL must be <code>https://developer.blackboard.com/.well-known/jwks.json</code>.'
     },
     {
@@ -648,23 +751,31 @@ function submitGrade() {
   var grading = document.getElementById('ags-grading').value;
   var resEl = document.getElementById('ags-result');
   resEl.innerHTML = '<div class="result-box">Submitting…</div>';
+  var payload = launchData.payload || {};
   var body = {
     launch_id: launchData.id,
-    score_given: score,
-    score_maximum: 100,
-    comment: comment,
-    activity_progress: activity,
-    grading_progress: grading,
+    userId: payload.sub || '',
+    scoreGiven: score,
+    scoreMaximum: 100,
+    activityProgress: activity,
+    gradingProgress: grading,
   };
-  apiFetch(BACKEND_URL + '/api/ags/score', {
+  if (comment) body.comment = comment;
+  // No lineitem_url: the server uses the launch's own AGS line item
+  apiFetch(BACKEND_URL + '/api/ags/scores', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
   })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      var ok = data.result && !data.result.error;
-      resEl.innerHTML = '<div class="result-box ' + (ok ? 'result-ok' : 'result-err') + '">' + esc(JSON.stringify(data.result, null, 2)) + '</div>';
+    .then(function(r) { return r.json().then(function(data) { return { ok: r.ok, data: data }; }); })
+    .then(function(res) {
+      var data = res.data;
+      if (!res.ok) {
+        var d = data.detail;
+        resEl.innerHTML = '<div class="result-box result-err">' + esc(typeof d === 'string' ? d : JSON.stringify(d || data, null, 2)) + '</div>';
+        return;
+      }
+      resEl.innerHTML = '<div class="result-box result-ok">Score submitted (HTTP ' + esc(data.status) + ')<br>' + esc(JSON.stringify(data.score_sent, null, 2)) + '</div>';
       renderExchanges('ags-exchanges', data.exchanges || []);
     })
     .catch(function(e) {
@@ -681,16 +792,25 @@ function fetchRoster() {
   var resEl = document.getElementById('nrps-result');
   resEl.innerHTML = '<div class="result-box">Fetching roster…</div>';
   var body = { launch_id: launchData.id };
-  if (role) body.role = role;
-  if (limit) body.limit = parseInt(limit);
-  apiFetch(BACKEND_URL + '/api/nrps/members', {
+  apiFetch(BACKEND_URL + '/api/nrps/memberships', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
   })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      var members = (data.result && data.result.members) || [];
+    .then(function(r) { return r.json().then(function(data) { return { ok: r.ok, data: data }; }); })
+    .then(function(res) {
+      var data = res.data;
+      if (!res.ok) {
+        var d = data.detail;
+        resEl.innerHTML = '<div class="result-box result-err">' + esc(typeof d === 'string' ? d : JSON.stringify(d || data, null, 2)) + '</div>';
+        return;
+      }
+      var members = Array.isArray(data.members) ? data.members : [];
+      // Role filter and limit are applied here; the server returns the whole roster
+      if (role) members = members.filter(function(m) {
+        return (m.roles || []).some(function(r) { return String(r).replace(/.*[#\/]/, '') === role; });
+      });
+      if (limit) members = members.slice(0, parseInt(limit));
       if (members.length === 0) {
         resEl.innerHTML = '<div class="result-box">No members returned.</div>';
       } else {

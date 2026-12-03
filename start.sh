@@ -17,7 +17,20 @@ check_command() {
   echo -e "${G}✓${N} $1 found"; return 0
 }
 
-check_command python3 "Install from https://python.org" || exit 1
+# Python 3.11+ is required: the tool uses datetime.UTC and modern typing.
+PY=""
+for c in python3.14 python3.13 python3.12 python3.11 python3; do
+  if command -v "$c" &>/dev/null \
+     && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' 2>/dev/null; then
+    PY="$c"; break
+  fi
+done
+if [ -z "$PY" ]; then
+  echo -e "${R}Python 3.11 or newer is required.${N} Found: $(python3 -V 2>&1 || echo none)"
+  echo -e "  Install one, e.g. ${W}brew install python@3.12${N}, then run ./start.sh again"
+  exit 1
+fi
+echo -e "${G}OK${N} $PY found ($("$PY" -V 2>&1))"
 check_command ngrok "Run: brew install ngrok/ngrok/ngrok  then: ngrok config add-authtoken <TOKEN>" || {
   echo ""
   echo -e "${R}ngrok is required — Blackboard needs a public HTTPS URL to send launches back to.${N}"
@@ -33,9 +46,13 @@ check_command ngrok "Run: brew install ngrok/ngrok/ngrok  then: ngrok config add
 echo ""
 
 # ── Virtual environment ────────────────────────────
+if [ -d "venv" ] && ! ./venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' 2>/dev/null; then
+  echo -e "${Y}Existing venv predates Python 3.11 - rebuilding it${N}"
+  rm -rf venv
+fi
 if [ ! -d "venv" ]; then
   echo -e "📦 Creating virtual environment..."
-  python3 -m venv venv
+  "$PY" -m venv venv
 fi
 # shellcheck disable=SC1091
 source venv/bin/activate
@@ -62,7 +79,8 @@ sleep 1
 
 # ── Start FastAPI ─────────────────────────────────
 echo "🌐 Starting FastAPI server..."
-uvicorn server:app --port 8080 --log-level warning &
+# Bound to loopback only: the outside world reaches the tool through ngrok, never directly
+uvicorn server:app --host 127.0.0.1 --port 8080 --log-level warning &
 SERVER_PID=$!
 
 # Wait until server responds
@@ -77,12 +95,12 @@ echo ""
 
 # ── Start ngrok ───────────────────────────────────
 echo "🔗 Starting ngrok tunnel..."
-NGROK_CMD="ngrok http 8080 --log stdout"
+NGROK_ARGS=(http 8080 --log stdout)
 if [ -n "${NGROK_DOMAIN:-}" ]; then
   echo -e "  Using static domain: ${G}$NGROK_DOMAIN${N}"
-  NGROK_CMD="ngrok http 8080 --domain=$NGROK_DOMAIN --log stdout"
+  NGROK_ARGS=(http 8080 "--domain=$NGROK_DOMAIN" --log stdout)
 fi
-eval "$NGROK_CMD" > /tmp/bb-lti-ngrok.log 2>&1 &
+ngrok "${NGROK_ARGS[@]}" > /tmp/bb-lti-ngrok.log 2>&1 &
 NGROK_PID=$!
 
 NGROK_URL=""

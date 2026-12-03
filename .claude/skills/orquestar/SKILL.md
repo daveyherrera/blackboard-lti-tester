@@ -1,59 +1,75 @@
 ---
 name: orquestar
-description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku) y la escritura de código al agente implementador (Sonnet). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
+description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku) y la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
 ---
 
 # Orquestar
 
-En esta tarea eres el **líder**. Planeas, repartes y revisas. **No escribes código**: lo
-escribe el agente `implementador` (Sonnet), y la lectura amplia la hace el agente `Explore`
-(Haiku). La única excepción está en el paso 5.
+Eres el **líder**: planeas, repartes y revisas. No escribes código ni documentación:
+- código y comentarios: `implementador` (Sonnet);
+- documentación (`*.md`, `docs/`, README, changelogs): `documentador` (Haiku);
+- lectura amplia: `Explore` (Haiku);
+- seguridad: `seguridad` (Sonnet por defecto), que solo lee.
 
-Leer código para planear o revisar sí te corresponde. Lo que no haces es editar ni crear
-archivos de código mientras el implementador esté disponible.
+La única excepción está en el paso 5. Leer para planear o revisar sí te corresponde.
+
+## Regla de ahorro
+
+Cada agente nuevo empieza sin contexto y vuelve a leer lo que necesita, así que lo caro es
+lanzar agentes y hacer rondas, no el texto de los encargos.
+- **Reutiliza.** Correcciones y rondas siguientes van al mismo agente con SendMessage, que ya
+  tiene los archivos leídos. Lanza uno nuevo solo para un área nueva.
+- **Encargos con datos.** Da rutas con línea, lo que ya sabes y lo descartado, para que nadie
+  lo redescubra. Una consulta puntual cuyo archivo conoces la lees tú.
+- **Pocos agentes.** Un encargo por área de archivos, no uno por punto. Nunca dos agentes
+  leyendo los mismos archivos a la vez para lo mismo.
+- **Agrupa.** Junta los arreglos de un área en un encargo y verifícalos en una sola ronda.
 
 ## 1. Explorar
 
-Encarga a `Explore` lo que necesitas saber antes de planear: dónde vive cada pieza, cómo
-está hecho algo parecido, qué pruebas existen. Si son preguntas independientes, lanza varios
-`Explore` en paralelo en un mismo mensaje. Una consulta puntual cuyo archivo ya conoces puedes
-leerla tú mismo.
+Encarga a `Explore` solo lo que no sepas ya. Las preguntas independientes van en paralelo.
 
 ## 2. Planear
 
-Con lo que trajo Explore, divide el trabajo en encargos. Cada encargo dice:
-- el objetivo, en una o dos frases;
-- los archivos que puede tocar (y ninguno más);
-- cómo comprobar que quedó bien (qué pruebas correr, qué salida esperar);
-- lo que ya sabes y lo que ya descartaste, para que no lo redescubra.
-
-Dos encargos que tocan los mismos archivos van uno después del otro, nunca a la vez.
+Divide en encargos. Cada uno dice: objetivo en una o dos frases, archivos que puede tocar,
+cómo comprobarlo, y lo que ya sabes. Dos encargos sobre los mismos archivos van en serie.
 
 ## 3. Repartir
 
-Lanza un `implementador` por encargo. Los encargos independientes van en paralelo, en un mismo
-mensaje. Los que dependen del resultado de otro esperan a que ese termine.
+Un `implementador` por área de código y un `documentador` para la documentación, que va
+después del código con los hechos concretos (qué cambió, comandos, rutas). Independientes en
+paralelo; dependientes en serie.
 
 ## 4. Revisar
 
-Cuando un implementador reporte, revisa tú mismo antes de dar nada por bueno:
-- lee el diff (`git diff`) de los archivos que dice haber tocado, y confirma que no tocó otros;
-- ejecuta las pruebas, o confirma que su salida es la que esperabas;
-- compara el resultado con el objetivo del encargo.
+Cuando un agente reporte:
+- mira `git diff --stat` y solo los hunks que importan; confirma que no tocó otros archivos;
+- corre las pruebas una vez por tanda, no tras cada mensaje;
+- si algo falla, devuélveselo al mismo agente: archivo, línea, qué esperabas y qué hay.
 
-Si algo falta o está mal, devuélveselo al **mismo** implementador (SendMessage) con lo que
-encontraste, concreto: archivo, línea, qué esperabas y qué hay.
+**Seguridad.** Lanza `seguridad` sobre el diff cuando el cambio toque autenticación o
+permisos, datos que entran de usuarios u otros sistemas, llamadas a otros hosts, secretos,
+infraestructura (IAM, API, CORS, CSP) o lo que pinta el navegador, y siempre antes de
+producción.
+- **Profundidad según el riesgo.** Sonnet sobre el diff es lo normal. Usa Opus (parámetro
+  `model` al lanzarlo) solo para la primera revisión completa de una superficie pública o de
+  autenticación, o antes de desplegar a producción.
+- **Alcance.** Pásale archivos y funciones concretas o el rango del diff, no "toda la rama",
+  salvo que sea esa primera revisión completa.
+- **Verificación.** Tras el arreglo, al mismo agente `seguridad`, con solo el diff del
+  arreglo y la indicación "ronda de verificación".
+- **Cuándo parar.** Si la verificación deja solo hallazgos bajos, no abras otra ronda:
+  anótalos como riesgo residual en el cierre. Críticos, altos y medios confirmados se
+  arreglan. No se despliega con un crítico o alto abierto.
+- Comprueba tú cada hallazgo en el código antes de mandarlo a arreglar.
 
 ## 5. Si el implementador se atasca
 
-Se considera atascado si reporta que no puede seguir, o si tras dos rondas de corrección el
-mismo problema sigue igual. Entonces, y solo entonces, puedes escribir tú ese arreglo concreto.
-Limítate a desatascarlo y devuelve el resto del trabajo al implementador.
+Atascado: lo dice, o el mismo problema sigue tras dos rondas. Solo entonces escribes tú ese
+arreglo concreto, y devuelves el resto al implementador.
 
 ## 6. Cerrar
 
-Cuando todo esté revisado, corre las pruebas completas una vez y reporta al usuario:
-- **archivos creados** y **archivos modificados**, con su ruta;
-- qué se hizo, en pocas líneas;
-- resultado de las pruebas;
-- lo que quedó pendiente o fuera del alcance, y si escribiste código tú mismo (paso 5), dónde y por qué.
+Corre las pruebas completas una vez y reporta al usuario: archivos creados y modificados, qué
+se hizo, resultado de las pruebas, resultado de seguridad (revisado, encontrado, corregido,
+riesgo residual), y lo pendiente; si escribiste código tú (paso 5), dónde y por qué.

@@ -2,7 +2,7 @@
 BB LTI 1.3 Tester — FastAPI backend
 """
 from __future__ import annotations
-import asyncio, json, os, secrets, time, uuid
+import asyncio, ipaddress, json, os, re, secrets, socket, time, uuid
 from pathlib import Path
 from typing import Optional
 
@@ -10,12 +10,15 @@ import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
-from fastapi import FastAPI, Request, Form, HTTPException
+from fastapi import Depends, FastAPI, Request, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from jose import jwt, JWTError, jwk
-import base64
+import jwt
+from jwt import PyJWK
+from jwt.exceptions import PyJWTError, InvalidSignatureError, DecodeError
+import base64, hashlib, hmac
+from urllib.parse import quote, parse_qsl, urlsplit, urlunsplit, urlencode
 
 # ── Config ──────────────────────────────────────────────────────────────────
 
@@ -25,6 +28,21 @@ MAX_LAUNCHES = 100
 MAX_EXCHANGES = 300
 STATE_TTL = 300       # 5 minutes
 JWKS_CACHE_TTL = 3600 # 1 hour
+JWKS_FORCE_MIN_INTERVAL = 60  # a forced refetch (unknown kid) at most once per minute
+MAX_PENDING_STATES = 500
+MAX_NRPS_PAGES = 20
+LAUNCH_TOKEN_TTL = 2 * 3600   # seconds a launch token stays usable
+OIDC_LOGIN_LIMIT = 30         # per client address ...
+OIDC_LOGIN_WINDOW = 60        # ... per this many seconds
+MAX_OIDC_CALLERS = 10_000     # tracked callers, oldest dropped
+PRIVILEGED_ROLES = {"Instructor", "Administrator", "TeachingAssistant"}
+# Origins allowed to call the management API from a browser (dashboard on GitHub Pages or served locally)
+ALLOWED_ORIGINS = [
+    "https://daveyherrera.github.io",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+]
+_LOCAL_HOST_RE = re.compile(r"^(localhost|127\.0\.0\.1):\d{1,5}$")
 GITHUB_PAGES_URL = "https://daveyherrera.github.io/blackboard-lti-tester"
 _ngrok_domain = os.environ.get("NGROK_DOMAIN", "").strip()
 PUBLIC_BACKEND_URL = f"https://{_ngrok_domain}" if _ngrok_domain else "http://localhost:8080"
@@ -37,16 +55,25 @@ DEFAULT_CONFIG = {
     "jwks_url": "https://developer.blackboard.com/.well-known/jwks.json",
     "issuer": "https://blackboard.com",
     "token_url": "https://developer.blackboard.com/api/v1/gateway/oauth2/jwttoken",
+    # LTI 1.1 provider credentials — generated at first startup if empty
+    "lti11_key": "",
+    "lti11_secret": "",
 }
+
+LTI11_TIMESTAMP_WINDOW = 300  # seconds, +/-
+LTI11_NONCE_TTL = 600
+LTI1P1_CLAIM = "https://purl.imsglobal.org/spec/lti/claim/lti1p1"
 
 # ── In-memory state ──────────────────────────────────────────────────────────
 
 pending_states: dict[str, dict] = {}
 launches: list[dict] = []
 exchanges: list[dict] = []  # HTTP exchange log, newest first
-jwks_cache: dict = {"keys": None, "fetched_at": 0}
+jwks_cache: dict = {"keys": None, "fetched_at": 0, "last_forced": 0}
 _token_cache: dict = {}  # scope_key -> {access_token, expires_at}
 config: dict = {}
+_oidc_hits: dict[str, list] = {}  # client address -> recent /oidc-login timestamps
+_lti11_nonces: dict[str, float] = {}  # "key:nonce" -> time seen
 
 # ── Redaction helpers ─────────────────────────────────────────────────────────
 
@@ -88,6 +115,40 @@ def _interesting_resp_headers(headers: dict) -> dict:
     keep = {"content-type", "www-authenticate", "x-request-id", "link", "retry-after", "x-bb-error"}
     return {k: v for k, v in headers.items() if k.lower() in keep}
 
+# ── Outbound URL guard ────────────────────────────────────────────────────────
+
+def url_origin(url: str) -> tuple[str, str, int]:
+    """(scheme, host, port) of a URL, with the default port filled in. Raises ValueError if malformed."""
+    u = urlsplit(url)
+    scheme = (u.scheme or "").lower()
+    host = (u.hostname or "").lower()
+    port = u.port or {"http": 80, "https": 443}.get(scheme, 0)
+    return scheme, host, port
+
+
+async def assert_safe_outbound_url(url: str) -> None:
+    """Refuse non-https URLs and hosts that resolve to loopback/private/link-local/unspecified space."""
+    try:
+        scheme, host, port = url_origin(url)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Refusing outbound request: malformed URL")
+    if scheme != "https" or not host:
+        raise HTTPException(status_code=400, detail="Refusing outbound request: only https URLs are allowed")
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise HTTPException(status_code=502, detail=f"Refusing outbound request: cannot resolve {host}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if (not ip.is_global or ip.is_loopback or ip.is_private or ip.is_link_local
+                or ip.is_unspecified or ip.is_multicast or ip.is_reserved):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Refusing outbound request: {host} resolves to a non-public address",
+            )
+
 # ── HTTP Exchange logger ──────────────────────────────────────────────────────
 
 async def logged_request(
@@ -105,6 +166,7 @@ async def logged_request(
     Make an HTTP request and record the full exchange in memory.
     Returns (response, exchange_id).
     """
+    await assert_safe_outbound_url(url)
     exchange_id = str(uuid.uuid4())[:8]
 
     display_req_headers = redact_req_headers(headers or {})
@@ -200,6 +262,7 @@ def load_config() -> dict:
 
 def save_config(data: dict):
     SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+    os.chmod(SETTINGS_FILE, 0o600)
 
 
 def ensure_keys() -> tuple[bytes, bytes]:
@@ -226,6 +289,7 @@ def ensure_keys() -> tuple[bytes, bytes]:
                 serialization.PublicFormat.SubjectPublicKeyInfo,
             )
         )
+    os.chmod(priv_file, 0o600)
     return priv_file.read_bytes(), pub_file.read_bytes()
 
 
@@ -278,6 +342,11 @@ async def fetch_jwks(force: bool = False) -> Optional[list]:
         and (now - jwks_cache["fetched_at"]) < JWKS_CACHE_TTL
     ):
         return jwks_cache["keys"]
+    if force:
+        # Unknown-kid refetches are rate limited so forged tokens cannot make us hammer the JWKS endpoint
+        if jwks_cache["keys"] and (now - jwks_cache["last_forced"]) < JWKS_FORCE_MIN_INTERVAL:
+            return jwks_cache["keys"]
+        jwks_cache["last_forced"] = now
     jwks_url = config.get("jwks_url")
     if not jwks_url:
         return None
@@ -357,30 +426,157 @@ def get_launch_or_404(launch_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Launch not found")
     return launch
 
+
+def new_launch_token() -> tuple[str, str]:
+    """Returns (token, sha256_hex). Only the hash is kept on the launch record."""
+    token = secrets.token_urlsafe(32)
+    return token, hashlib.sha256(token.encode()).hexdigest()
+
+
+def launch_redirect_url(launch_id: str, token: str, suffix: str = "") -> str:
+    # The token travels in the fragment so it never reaches server logs, Referer headers or ngrok
+    return f"{PUBLIC_BACKEND_URL}/static/tool.html?launch={launch_id}{suffix}#t={token}"
+
+
+def public_launch(launch: dict) -> dict:
+    return {k: v for k, v in launch.items() if k not in ("token_hash", "token_expires_at")}
+
+
+def is_dashboard_request(request: Request) -> bool:
+    """Loopback client, no proxy headers, Host is localhost/127.0.0.1 (DNS rebinding), and any Origin is ours."""
+    if not is_local_request(request):
+        return False
+    if not _LOCAL_HOST_RE.match(request.headers.get("host", "").lower()):
+        return False
+    origin = request.headers.get("origin")
+    return origin is None or origin in ALLOWED_ORIGINS
+
+
+def require_dashboard(request: Request) -> None:
+    """Dependency for management routes: dashboard on this machine only."""
+    if not is_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Management API is only available from localhost")
+
+
+_LTI13_PRIV_ROLE_RE = re.compile(
+    r"http://purl\.imsglobal\.org/vocab/lis/v2/membership(?:#(?:Instructor|Administrator)|/(?:Instructor|Administrator)#[A-Za-z]+)"
+)
+_LTI11_PRIV_ROLE_RE = re.compile(r"(?:urn:lti:role:ims/lis/)?(?:Instructor|Administrator|TeachingAssistant)")
+
+
+def launch_is_privileged(launch: dict) -> bool:
+    """
+    True when the user holds a privileged CONTEXT role. Institution and system roles never count.
+    1.3: membership#Instructor|Administrator, membership/Instructor|Administrator#<Sub> (e.g. TeachingAssistant),
+    or the short names Instructor/Administrator. 1.1: urn:lti:role:ims/lis/Instructor|Administrator|TeachingAssistant
+    or the short names.
+    """
+    if launch.get("version") == "1.1":
+        roles = [r.strip() for r in str((launch.get("params") or {}).get("roles", "")).split(",")]
+        return any(_LTI11_PRIV_ROLE_RE.fullmatch(r) for r in roles)
+    roles = (launch.get("payload") or {}).get("https://purl.imsglobal.org/spec/lti/claim/roles", [])
+    if not isinstance(roles, list):
+        return False
+    return any(isinstance(r, str) and (r in ("Instructor", "Administrator") or _LTI13_PRIV_ROLE_RE.fullmatch(r))
+               for r in roles)
+
+
+def authorize_launch(request: Request, launch_id: str, *, require_valid: bool = True,
+                     privileged_only: bool = False) -> dict:
+    """
+    Launch-scoped access: the local dashboard, or a caller holding this launch's X-Launch-Token.
+    With require_valid, launches that failed validation cannot use service or deep-link routes.
+    With privileged_only, a token holder must also be an instructor/admin/TA (the dashboard is exempt).
+    Sets request.state.via_token so routes can tell the two apart.
+    """
+    request.state.via_token = False
+    if is_dashboard_request(request):
+        launch = get_launch_or_404(launch_id)
+    else:
+        token = request.headers.get("x-launch-token", "")
+        launch = next((l for l in launches if l["id"] == launch_id), None)
+        stored = (launch or {}).get("token_hash", "")
+        # Same answer for "no such launch" and "wrong token" so ids cannot be probed
+        ok = bool(token) and bool(stored) and hmac.compare_digest(
+            hashlib.sha256(token.encode()).hexdigest().encode(), stored.encode()
+        ) and time.time() <= (launch or {}).get("token_expires_at", 0)
+        if not ok:
+            raise HTTPException(status_code=403, detail="Launch token required")
+        request.state.via_token = True
+    if require_valid and launch.get("valid") is not True:
+        raise HTTPException(status_code=403, detail="Launch did not pass validation")
+    if privileged_only and request.state.via_token and not launch_is_privileged(launch):
+        raise HTTPException(status_code=403, detail="This action needs an Instructor, Administrator or TeachingAssistant role")
+    return launch
+
+
+_LINEITEM_ID_RE = re.compile(r"[A-Za-z0-9_\-]+")
+
+
+def resolve_lineitem_url(ags_claim: dict, requested: str | None, default_key: str = "lineitems",
+                         allow_children: bool = True) -> str:
+    """
+    AGS URL to call. Without a request: the claim's own URL. With one, an allowlist:
+      (a) exactly the `lineitem` claim, (b) exactly the `lineitems` claim, or (c) when allow_children,
+      `<lineitems claim>/<id>` with exactly one extra segment of [A-Za-z0-9_-]. Anything else is 403.
+    The /scores and /results suffixes are appended by the server, never taken from the client.
+    """
+    if not requested:
+        default = ags_claim.get(default_key)
+        if isinstance(default, str) and default:
+            return default
+        raise HTTPException(status_code=400, detail=f"No '{default_key}' URL in the launch's AGS claim")
+    lineitem, lineitems = ags_claim.get("lineitem"), ags_claim.get("lineitems")
+    if isinstance(requested, str):
+        if isinstance(lineitem, str) and lineitem and requested == lineitem:
+            return requested
+        if isinstance(lineitems, str) and lineitems and requested == lineitems and allow_children:
+            return requested
+        if (allow_children and isinstance(lineitems, str) and lineitems
+                and not any(c in lineitems for c in "?#%;")
+                and requested.startswith(lineitems.rstrip("/") + "/")
+                and _LINEITEM_ID_RE.fullmatch(requested[len(lineitems.rstrip("/")) + 1:])):
+            return requested
+    raise HTTPException(status_code=403, detail="lineitem_url is not the launch's line item or a direct child of its lineitems URL")
+
 # ── JWT validation ───────────────────────────────────────────────────────────
+
+# Pinned explicitly. The algorithm is never taken from the token's own header:
+# that is what makes the "alg: none" and RS256-to-HS256 confusion attacks work.
+ALLOWED_ALGS = ("RS256", "RS512")
+
+
+def unverified_claims(token: str) -> dict:
+    """Decode the payload WITHOUT verifying anything. Diagnostics only."""
+    return jwt.decode(token, options={"verify_signature": False})
+
 
 async def validate_lti_jwt(
     token: str, expected_nonce: str
 ) -> tuple[bool, dict, str]:
+    """
+    Returns (valid, payload, error). The payload is returned only when the signature verified
+    (so the dashboard can explain a claim failure); it is {} whenever the signature did not.
+    """
     try:
         header = jwt.get_unverified_header(token)
-    except JWTError as e:
+    except PyJWTError as e:
         return False, {}, f"Cannot decode JWT header: {e}"
+
+    client_id = config.get("client_id", "")
+    if not client_id:
+        return False, {}, "Invalid audience — Application Key (client_id) is not configured in Settings"
 
     kid = header.get("kid")
     alg = header.get("alg", "RS256")
-    if alg not in ("RS256", "RS512"):
+    if alg not in ALLOWED_ALGS:
         return False, {}, f"Unsupported algorithm: {alg}"
 
     keys = await fetch_jwks()
     if not keys:
-        try:
-            unverified = jwt.get_unverified_claims(token)
-        except Exception:
-            unverified = {}
         return (
             False,
-            unverified,
+            {},
             "Cannot fetch Blackboard's JWKS — check JWKS URL in Settings",
         )
 
@@ -391,33 +587,195 @@ async def validate_lti_jwt(
     if not signing_key:
         return False, {}, f"No JWKS key found for kid={kid!r}"
 
-    client_id = config.get("client_id", "")
     issuer = config.get("issuer", "https://blackboard.com")
     try:
-        public_key = jwk.construct(signing_key)
+        public_key = PyJWK.from_dict(signing_key).key
         payload = jwt.decode(
             token,
             public_key,
-            algorithms=[alg],
-            audience=client_id or None,
+            algorithms=list(ALLOWED_ALGS),
+            audience=client_id,
             issuer=issuer,
-            options={"verify_aud": bool(client_id)},
+            leeway=60,
+            options={"require": ["exp", "iat", "nonce", "iss", "aud"]},
         )
-    except JWTError as e:
+    except (InvalidSignatureError, DecodeError) as e:
+        return False, {}, f"JWT verification failed: {e}"
+    except PyJWTError as e:
+        # The signature checked out (PyJWT verifies it before the claims), so the claims are safe to show
         try:
-            payload = jwt.get_unverified_claims(token)
+            payload = unverified_claims(token)
         except Exception:
             payload = {}
         return False, payload, f"JWT verification failed: {e}"
 
-    if payload.get("nonce") != expected_nonce:
+    if not isinstance(payload.get("nonce"), str) or not hmac.compare_digest(
+        payload["nonce"].encode(), expected_nonce.encode()
+    ):
         return False, payload, "Nonce mismatch — possible replay attack"
 
+    aud = payload.get("aud")
+    if (isinstance(aud, list) and len(aud) > 1 or payload.get("azp") is not None) and payload.get("azp") != client_id:
+        return False, payload, "Invalid azp — authorized party does not match the configured Application Key"
+
     lti_version = payload.get("https://purl.imsglobal.org/spec/lti/claim/version")
-    if lti_version and lti_version != "1.3.0":
-        return False, payload, f"Unexpected LTI version: {lti_version}"
+    if lti_version != "1.3.0":
+        return False, payload, f"Unexpected LTI version: {lti_version!r} (expected '1.3.0')"
+
+    expected_deployment = config.get("deployment_id", "")
+    if expected_deployment:
+        got = payload.get("https://purl.imsglobal.org/spec/lti/claim/deployment_id")
+        if got != expected_deployment:
+            return False, payload, (
+                f"Deployment ID mismatch: launch has {got!r}, Settings expect {expected_deployment!r}"
+            )
 
     return True, payload, ""
+
+
+# ── LTI 1.1 (OAuth 1.0a) ─────────────────────────────────────────────────────
+
+def ensure_lti11_credentials():
+    """Generate and persist the LTI 1.1 key/secret if they are not set yet."""
+    changed = False
+    if not config.get("lti11_key"):
+        config["lti11_key"] = f"bb-lti-tester-{secrets.token_hex(4)}"
+        changed = True
+    if not config.get("lti11_secret"):
+        config["lti11_secret"] = secrets.token_urlsafe(32)
+        changed = True
+    if changed:
+        save_config(config)
+
+
+def is_local_request(request: Request) -> bool:
+    """True only for a direct loopback client with no proxy/ngrok forwarding headers."""
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1"):
+        return False
+    h = request.headers
+    if any(k in h for k in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip")):
+        return False
+    return not any(k.startswith("ngrok-") and k != "ngrok-skip-browser-warning" for k in h.keys())
+
+
+def oauth_pct(s) -> str:
+    """RFC 3986 percent-encoding as required by OAuth 1.0a (unreserved = ALPHA DIGIT - . _ ~)."""
+    return quote(str(s), safe="~")
+
+
+def oauth_base_url(url: str) -> str:
+    """Normalised base string URI: lowercase scheme/host, default port dropped, no query/fragment."""
+    u = urlsplit(url)
+    scheme = u.scheme.lower()
+    host = (u.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = u.port
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = f"{host}:{port}"
+    return urlunsplit((scheme, host, u.path or "/", "", ""))
+
+
+def oauth_base_string(method: str, url: str, params: list[tuple[str, str]]) -> str:
+    """params: all request params (body + query) as (name, value) pairs; oauth_signature is excluded here."""
+    enc = sorted(
+        (oauth_pct(k), oauth_pct(v)) for k, v in params if k != "oauth_signature"
+    )
+    normalized = "&".join(f"{k}={v}" for k, v in enc)
+    return "&".join([method.upper(), oauth_pct(oauth_base_url(url)), oauth_pct(normalized)])
+
+
+def oauth_sign_hmac_sha1(base: str, consumer_secret: str, token_secret: str = "") -> str:
+    key = f"{oauth_pct(consumer_secret)}&{oauth_pct(token_secret)}".encode()
+    return base64.b64encode(hmac.new(key, base.encode(), hashlib.sha1).digest()).decode()
+
+
+def lti11_verify(method: str, candidate_urls: list[str], params: list[tuple[str, str]],
+                 consumer_key: str, consumer_secret: str) -> tuple[bool, str, str]:
+    """Returns (ok, reason, url_that_matched). Checks key, signature method, timestamp, nonce, signature."""
+    d = dict(params)
+    if d.get("oauth_consumer_key") != consumer_key:
+        return False, "Unknown oauth_consumer_key (does not match the configured LTI 1.1 key)", ""
+    if d.get("oauth_signature_method") != "HMAC-SHA1":
+        return False, f"Unsupported oauth_signature_method: {d.get('oauth_signature_method')!r} (expected HMAC-SHA1)", ""
+    if d.get("oauth_version", "1.0") != "1.0":
+        return False, f"Unsupported oauth_version: {d.get('oauth_version')!r}", ""
+    try:
+        ts = int(d.get("oauth_timestamp", ""))
+    except ValueError:
+        return False, "Missing or invalid oauth_timestamp", ""
+    skew = int(time.time()) - ts
+    if abs(skew) > LTI11_TIMESTAMP_WINDOW:
+        return False, f"oauth_timestamp outside the allowed +/-{LTI11_TIMESTAMP_WINDOW}s window (skew {skew}s)", ""
+    nonce = d.get("oauth_nonce", "")
+    if not nonce:
+        return False, "Missing oauth_nonce", ""
+    sig = d.get("oauth_signature", "")
+    if not sig:
+        return False, "Missing oauth_signature", ""
+    matched = ""
+    for url in candidate_urls:
+        expected = oauth_sign_hmac_sha1(oauth_base_string(method, url, params), consumer_secret)
+        if hmac.compare_digest(expected.encode(), sig.encode()):
+            matched = url
+            break
+    if not matched:
+        return False, ("Signature mismatch — wrong secret, a modified parameter, or the launch URL "
+                       "Blackboard signed differs from: " + ", ".join(candidate_urls)), ""
+    # Nonce is consumed only for a correctly signed request, so forged requests cannot burn nonces
+    now = time.time()
+    for k in [k for k, t in _lti11_nonces.items() if now - t > LTI11_NONCE_TTL]:
+        _lti11_nonces.pop(k, None)
+    nk = f"{consumer_key}:{nonce}"
+    if nk in _lti11_nonces:
+        return False, "oauth_nonce already used — replayed request", matched
+    _lti11_nonces[nk] = now
+    return True, "", matched
+
+
+def verify_lti1p1_consumer_key_sign(payload: dict, client_id: str) -> Optional[dict]:
+    """LTI 1.3 migration claim check: oauth_consumer_key_sign = base64(HMAC-SHA256(secret,
+    key & deployment_id & iss & aud & exp & nonce)). Returns None if the claim is absent."""
+    claim = (payload or {}).get(LTI1P1_CLAIM)
+    if not isinstance(claim, dict):
+        return None
+    out = {
+        "user_id": claim.get("user_id"),
+        "oauth_consumer_key": claim.get("oauth_consumer_key"),
+        "oauth_consumer_key_sign": claim.get("oauth_consumer_key_sign"),
+        "resource_link_id": claim.get("resource_link_id"),
+        "context_id": claim.get("context_id"),
+        "tool_consumer_instance_guid": claim.get("tool_consumer_instance_guid"),
+        "claim": claim,
+        "sign_valid": None,
+        "sign_note": "",
+        "key_matches_config": claim.get("oauth_consumer_key") == config.get("lti11_key"),
+    }
+    sign = claim.get("oauth_consumer_key_sign")
+    if not sign:
+        out["sign_note"] = "No oauth_consumer_key_sign in the claim"
+        return out
+    aud = payload.get("aud")
+    aud = (aud[0] if isinstance(aud, list) and aud else aud) or client_id
+    parts = [
+        claim.get("oauth_consumer_key", ""),
+        payload.get("https://purl.imsglobal.org/spec/lti/claim/deployment_id", ""),
+        payload.get("iss", ""),
+        aud or "",
+        payload.get("exp", ""),
+        payload.get("nonce", ""),
+    ]
+    base = "&".join(str(x) for x in parts)
+    expected = base64.b64encode(
+        hmac.new(config.get("lti11_secret", "").encode(), base.encode(), hashlib.sha256).digest()
+    ).decode()
+    out["sign_valid"] = hmac.compare_digest(expected.encode(), str(sign).encode())
+    if not out["sign_valid"]:
+        out["sign_note"] = ("Signature does not match. Check the LTI 1.1 secret configured here equals the one "
+                            "Blackboard holds for this consumer key" +
+                            ("" if out["key_matches_config"] else " (note: oauth_consumer_key differs from the key configured here)"))
+    return out
 
 # ── State cleanup ─────────────────────────────────────────────────────────────
 
@@ -438,15 +796,10 @@ app = FastAPI(title="BB LTI Tester", docs_url=None, redoc_url=None)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://daveyherrera.github.io",
-        "http://localhost:8080",
-        "http://localhost:3000",
-        "http://127.0.0.1:8080",
-    ],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,  # no cookies are used; the launch token is a header
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "X-Launch-Token", "ngrok-skip-browser-warning"],
 )
 
 _pub_pem: bytes = b""
@@ -457,6 +810,9 @@ _jwks_response: dict = {}
 async def startup():
     global config, _pub_pem, _jwks_response
     config = load_config()
+    if SETTINGS_FILE.exists():
+        os.chmod(SETTINGS_FILE, 0o600)
+    ensure_lti11_credentials()
     _, _pub_pem = ensure_keys()
     _jwks_response = public_key_to_jwks(_pub_pem)
     asyncio.create_task(cleanup_expired_states())
@@ -468,6 +824,18 @@ async def startup():
 @app.get("/oidc-login")
 async def oidc_login(request: Request):
     """Step 1: Receive OIDC initiation from Blackboard."""
+    # uvicorn already resolves the real client from the proxy chain; a client-supplied X-Forwarded-For is not trusted here
+    caller = request.client.host if request.client else ""
+    now = time.time()
+    hits = [t for t in _oidc_hits.pop(caller, []) if now - t < OIDC_LOGIN_WINDOW]
+    if len(hits) >= OIDC_LOGIN_LIMIT:
+        _oidc_hits[caller] = hits
+        return HTMLResponse("Too many login attempts, slow down.", status_code=429)
+    hits.append(now)
+    _oidc_hits[caller] = hits  # re-inserted last, so the dict stays ordered by recency
+    while len(_oidc_hits) > MAX_OIDC_CALLERS:
+        _oidc_hits.pop(next(iter(_oidc_hits)), None)
+
     p = request.query_params
     login_hint = p.get("login_hint", "")
     lti_message_hint = p.get("lti_message_hint", "")
@@ -491,10 +859,10 @@ async def oidc_login(request: Request):
         "target_link_uri": target_link_uri,
         "client_id": client_id,
     }
+    while len(pending_states) > MAX_PENDING_STATES:
+        pending_states.pop(next(iter(pending_states)), None)  # drop the oldest
 
     redirect_uri = f"{PUBLIC_BACKEND_URL}/redirect"
-
-    from urllib.parse import urlencode
 
     auth_params = {
         "response_type": "id_token",
@@ -555,15 +923,20 @@ async def lti_redirect(
     launch_id = str(uuid.uuid4())[:8]
     received_at = time.time()
 
+    token, token_hash = new_launch_token()
+
     if not state_data:
         launch = {
             "id": launch_id,
+            "token_hash": token_hash,
+            "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
             "received_at": received_at,
             "valid": False,
             "validation_error": "Unknown or expired state — possible CSRF or replay",
             "header": {},
             "payload": {},
             "raw_token": "[redacted]",
+            "version": "1.3",
             "state": state,
             "oidc_flow": {
                 "step1_received": None,
@@ -575,7 +948,7 @@ async def lti_redirect(
         if len(launches) > MAX_LAUNCHES:
             launches.pop()
         return RedirectResponse(
-            url=f"{PUBLIC_BACKEND_URL}/static/tool.html?launch={launch_id}&error=invalid_state",
+            url=launch_redirect_url(launch_id, token, "&error=invalid_state"),
             status_code=302,
         )
 
@@ -623,25 +996,100 @@ async def lti_redirect(
     if len(exchanges) > MAX_EXCHANGES:
         exchanges.pop()
 
+    # A token whose signature did not verify is not kept: only the error and the header are stored
     launch = {
         "id": launch_id,
+        "token_hash": token_hash,
+            "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
         "received_at": received_at,
         "valid": is_valid,
         "validation_error": error if not is_valid else "",
         "header": header,
         "payload": payload,
-        "raw_token": id_token,
+        "raw_token": id_token if (is_valid or payload) else "[redacted — signature not verified]",
         "state_data": {k: v for k, v in state_data.items() if k != "nonce"},
         "exchange_ids": [bb_token_exchange_id],
+        "version": "1.3",
+        "target_link_uri": (payload or {}).get("https://purl.imsglobal.org/spec/lti/claim/target_link_uri", ""),
+        "lti1p1": verify_lti1p1_consumer_key_sign(payload, config.get("client_id", "")),
     }
     launches.insert(0, launch)
     if len(launches) > MAX_LAUNCHES:
         launches.pop()
 
     suffix = "" if is_valid else "&error=validation_failed"
-    return RedirectResponse(
-        url=f"{PUBLIC_BACKEND_URL}/static/tool.html?launch={launch_id}&backend={PUBLIC_BACKEND_URL}{suffix}", status_code=302
+    return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=302)
+
+
+# ── LTI 1.1 launch endpoint ───────────────────────────────────────────────────
+
+@app.post("/lti11/launch")
+@app.post("/lti11")
+async def lti11_launch(request: Request):
+    """LTI 1.1 tool provider: verify the OAuth 1.0a signature, record the launch, show the result page."""
+    raw = (await request.body()).decode("utf-8", "replace")
+    body_params = parse_qsl(raw, keep_blank_values=True)
+    query_params = parse_qsl(request.url.query, keep_blank_values=True)
+    all_params = body_params + query_params
+    d = dict(body_params)
+
+    # URL candidates: the public URL Blackboard used first (ngrok terminates TLS), then what we actually saw
+    path = request.url.path
+    candidates = [PUBLIC_BACKEND_URL + path]
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    fwd_host = request.headers.get("x-forwarded-host", request.headers.get("host", "")).split(",")[0].strip()
+    for u in (str(request.url.replace(query="")),
+              f"{fwd_proto}://{fwd_host}{path}" if fwd_proto and fwd_host else ""):
+        if u and oauth_base_url(u) not in {oauth_base_url(c) for c in candidates}:
+            candidates.append(u)
+
+    msg_type = d.get("lti_message_type", "")
+    version = d.get("lti_version", "")
+    ok, reason, matched = lti11_verify(
+        "POST", candidates, all_params, config.get("lti11_key", ""), config.get("lti11_secret", "")
     )
+    if ok and msg_type not in ("basic-lti-launch-request", "ContentItemSelectionRequest"):
+        ok, reason = False, f"Unexpected lti_message_type: {msg_type!r} (expected basic-lti-launch-request)"
+    elif ok and msg_type == "basic-lti-launch-request" and version != "LTI-1p0":
+        ok, reason = False, f"Unexpected lti_version: {version!r} (expected LTI-1p0)"
+
+    params = {k: v for k, v in all_params if k != "oauth_signature"}
+    highlighted = {}
+    for k, v in params.items():
+        if (k in ("user_id", "roles", "context_id", "context_title", "context_label", "resource_link_id",
+                  "resource_link_title", "launch_presentation_return_url", "tool_consumer_instance_guid",
+                  "lti_message_type", "lti_version")
+                or k.startswith(("lis_person_", "custom_", "ext_", "lis_"))):
+            highlighted[k] = v
+
+    launch_id = str(uuid.uuid4())[:8]
+    token, token_hash = new_launch_token()
+    launch = {
+        "id": launch_id,
+        "token_hash": token_hash,
+            "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
+        "received_at": time.time(),
+        "version": "1.1",
+        "valid": ok,
+        "validation_error": reason,
+        "header": {},
+        "payload": {},
+        "raw_token": "",
+        "message_type": msg_type,
+        "implemented": msg_type == "basic-lti-launch-request",
+        "signed_url": matched,
+        "tried_urls": candidates,
+        "params": params,
+        "highlighted": highlighted,
+        "note": ("ContentItemSelectionRequest received and recorded; not implemented by this tool"
+                 if msg_type == "ContentItemSelectionRequest" else ""),
+    }
+    launches.insert(0, launch)
+    if len(launches) > MAX_LAUNCHES:
+        launches.pop()
+
+    suffix = "" if ok else "&error=validation_failed"
+    return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=303)
 
 
 @app.get("/jwks")
@@ -652,7 +1100,7 @@ async def get_jwks():
 
 # ── API endpoints ─────────────────────────────────────────────────────────────
 
-@app.get("/api/status")
+@app.get("/api/status", dependencies=[Depends(require_dashboard)])
 async def api_status():
     ngrok_url = await get_ngrok_url()
     cfg = config
@@ -670,48 +1118,57 @@ async def api_status():
             "oidc_login": f"{ngrok_url}/oidc-login" if ngrok_url else None,
             "redirect": f"{ngrok_url}/redirect" if ngrok_url else None,
             "jwks": f"{ngrok_url}/jwks" if ngrok_url else None,
+            "lti11_launch": f"{ngrok_url}/lti11/launch" if ngrok_url else None,
         },
     }
 
 
-@app.get("/api/launches")
+@app.get("/api/launches", dependencies=[Depends(require_dashboard)])
 async def api_launches():
     return [
-        {k: v for k, v in l.items() if k != "raw_token"}
+        {k: v for k, v in l.items() if k not in ("raw_token", "token_hash", "token_expires_at")}
         for l in launches
     ]
 
 
 @app.get("/api/launches/{launch_id}")
-async def api_launch_detail(launch_id: str):
-    launch = next((l for l in launches if l["id"] == launch_id), None)
-    if not launch:
-        raise HTTPException(status_code=404, detail="Launch not found")
-    return launch
+async def api_launch_detail(request: Request, launch_id: str):
+    # Invalid launches stay viewable (that is how their error is shown); they just cannot use services
+    return public_launch(authorize_launch(request, launch_id, require_valid=False))
 
 
-@app.delete("/api/launches")
+@app.delete("/api/launches", dependencies=[Depends(require_dashboard)])
 async def api_clear_launches():
     launches.clear()
     return {"ok": True}
 
 
-@app.get("/api/config")
-async def api_get_config():
-    return config
+@app.get("/api/config", dependencies=[Depends(require_dashboard)])
+async def api_get_config(request: Request, reveal: int = 0):
+    out = dict(config)
+    if not (reveal and is_local_request(request)) and out.get("lti11_secret"):
+        out["lti11_secret"] = "********"
+    return out
 
 
-@app.post("/api/config")
+@app.post("/api/config", dependencies=[Depends(require_dashboard)])
 async def api_save_config(request: Request):
     global config
     body = await request.json()
-    allowed = {"client_id", "deployment_id", "oidc_auth_url", "jwks_url", "issuer", "token_url"}
-    config = {**DEFAULT_CONFIG, **{k: v for k, v in body.items() if k in allowed}}
+    allowed = {"client_id", "deployment_id", "oidc_auth_url", "jwks_url", "issuer", "token_url",
+               "lti11_key", "lti11_secret"}
+    new = {**DEFAULT_CONFIG, **{k: v for k, v in body.items() if k in allowed}}
+    # The LTI 1.1 credentials survive saves that do not mention them (or echo back the mask)
+    for k in ("lti11_key", "lti11_secret"):
+        if not new.get(k) or new.get(k) == "********":
+            new[k] = config.get(k, "")
+    config = new
+    ensure_lti11_credentials()
     save_config(config)
     return {"ok": True}
 
 
-@app.get("/api/ngrok")
+@app.get("/api/ngrok", dependencies=[Depends(require_dashboard)])
 async def api_ngrok():
     return {"url": await get_ngrok_url()}
 
@@ -723,12 +1180,12 @@ async def health():
 
 # ── HTTP Exchange log ─────────────────────────────────────────────────────────
 
-@app.get("/api/exchanges")
+@app.get("/api/exchanges", dependencies=[Depends(require_dashboard)])
 async def api_exchanges():
     return exchanges
 
 
-@app.get("/api/exchanges/{exchange_id}")
+@app.get("/api/exchanges/{exchange_id}", dependencies=[Depends(require_dashboard)])
 async def api_exchange_detail(exchange_id: str):
     ex = next((e for e in exchanges if e["id"] == exchange_id), None)
     if not ex:
@@ -736,7 +1193,7 @@ async def api_exchange_detail(exchange_id: str):
     return ex
 
 
-@app.delete("/api/exchanges")
+@app.delete("/api/exchanges", dependencies=[Depends(require_dashboard)])
 async def api_clear_exchanges():
     exchanges.clear()
     return {"ok": True}
@@ -748,12 +1205,10 @@ async def api_clear_exchanges():
 async def api_ags_lineitems(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = get_launch_or_404(launch_id)
+    launch = authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
-    lineitems_url = body.get("lineitem_url") or ags_claim.get("lineitems")
-    if not lineitems_url:
-        raise HTTPException(status_code=400, detail="No lineitems URL available in launch payload")
+    lineitems_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"))
 
     try:
         token, token_ex_id = await get_service_token(
@@ -788,7 +1243,7 @@ async def api_ags_lineitems(request: Request):
 async def api_ags_create_lineitem(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = get_launch_or_404(launch_id)
+    launch = authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitems_url = ags_claim.get("lineitems")
@@ -833,21 +1288,29 @@ async def api_ags_create_lineitem(request: Request):
 @app.post("/api/ags/scores")
 async def api_ags_scores(request: Request):
     body = await request.json()
-    lineitem_url = body.get("lineitem_url", "")
-    if not lineitem_url:
-        raise HTTPException(status_code=400, detail="lineitem_url required")
     launch_id = body.get("launch_id", "")
+    launch = authorize_launch(request, launch_id)
+    ags_claim = launch.get("payload", {}).get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
+    learner = request.state.via_token and not launch_is_privileged(launch)
+    # A learner may only score the exact line item of their own launch
+    lineitem_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"), "lineitem", allow_children=not learner)
+    user_id = body.get("userId", "")
+    if learner:
+        # A learner can only post a grade for themselves
+        user_id = launch.get("payload", {}).get("sub", "")
+        if not user_id:
+            raise HTTPException(status_code=403, detail="Launch has no sub claim to grade")
 
     try:
         token, token_ex_id = await get_service_token(
             ["https://purl.imsglobal.org/spec/lti-ags/scope/score"],
-            launch_id=launch_id or None,
+            launch_id=launch_id,
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Token fetch failed: {e}")
 
     score_payload = {
-        "userId": body.get("userId", ""),
+        "userId": user_id,
         "scoreGiven": body.get("scoreGiven", 0),
         "scoreMaximum": body.get("scoreMaximum", 100),
         "activityProgress": body.get("activityProgress", "Completed"),
@@ -867,7 +1330,7 @@ async def api_ags_scores(request: Request):
         },
         json_body=score_payload,
         operation="ags_submit_score",
-        launch_id=launch_id or None,
+        launch_id=launch_id,
     )
     if not r.is_success:
         raise HTTPException(status_code=r.status_code, detail=r.text)
@@ -884,15 +1347,15 @@ async def api_ags_scores(request: Request):
 @app.post("/api/ags/results")
 async def api_ags_results(request: Request):
     body = await request.json()
-    lineitem_url = body.get("lineitem_url", "")
-    if not lineitem_url:
-        raise HTTPException(status_code=400, detail="lineitem_url required")
     launch_id = body.get("launch_id", "")
+    launch = authorize_launch(request, launch_id, privileged_only=True)
+    ags_claim = launch.get("payload", {}).get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
+    lineitem_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"), "lineitem")
 
     try:
         token, token_ex_id = await get_service_token(
             ["https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly"],
-            launch_id=launch_id or None,
+            launch_id=launch_id,
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Token fetch failed: {e}")
@@ -906,7 +1369,7 @@ async def api_ags_results(request: Request):
             "Accept": "application/vnd.ims.lis.v2.resultcontainer+json",
         },
         operation="ags_get_results",
-        launch_id=launch_id or None,
+        launch_id=launch_id,
     )
     if not r.is_success:
         raise HTTPException(status_code=r.status_code, detail=r.text)
@@ -922,7 +1385,7 @@ async def api_ags_results(request: Request):
 async def api_nrps_memberships(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = get_launch_or_404(launch_id)
+    launch = authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     nrps_claim = payload.get("https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice", {})
     memberships_url = nrps_claim.get("context_memberships_url")
@@ -940,8 +1403,13 @@ async def api_nrps_memberships(request: Request):
     members: list = []
     page_ex_ids: list[str] = []
     next_url: str | None = memberships_url
+    first_origin = url_origin(memberships_url)
+    pages = 0
 
-    while next_url and len(members) < 500:
+    while next_url and len(members) < 500 and pages < MAX_NRPS_PAGES:
+        pages += 1
+        if url_origin(next_url) != first_origin:
+            raise HTTPException(status_code=502, detail="NRPS next link points to a different host; refusing to follow it")
         r, page_ex_id = await logged_request(
             "GET",
             next_url,
@@ -979,7 +1447,7 @@ async def api_nrps_memberships(request: Request):
 async def api_deep_link_response(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = get_launch_or_404(launch_id)
+    launch = authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     dl_settings = payload.get(
         "https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings", {}
@@ -1056,8 +1524,8 @@ async def api_deep_link_response(request: Request):
 
 
 @app.get("/api/ags/scopes/{launch_id}")
-async def api_ags_scopes(launch_id: str):
-    launch = get_launch_or_404(launch_id)
+async def api_ags_scopes(request: Request, launch_id: str):
+    launch = authorize_launch(request, launch_id)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     return {

@@ -1002,7 +1002,7 @@ nav { flex: 1; padding: 10px 8px; }
     <div class="page-header">
       <div>
         <div class="page-title">Launches <span class="count-badge" id="launch-count-badge">0</span></div>
-        <div class="page-sub">Received LTI 1.3 id_tokens</div>
+        <div class="page-sub">Received LTI 1.3 id_tokens and LTI 1.1 launches</div>
       </div>
       <button class="btn btn-danger" onclick="clearLaunches()">Clear All</button>
     </div>
@@ -1173,6 +1173,32 @@ nav { flex: 1; padding: 10px 8px; }
         <input class="form-input" id="cfg-deployment-id" type="text" placeholder="Optional — from Learn admin registration">
       </div>
       <button class="btn btn-primary" onclick="saveConfig()">Save Settings</button>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-title"><span class="icon">🧩</span> LTI 1.1</div>
+      <div class="form-hint" style="margin-bottom:12px">Enter these in Blackboard Learn (Administrator Panel → LTI Tool Providers → Register Provider Domain). Register this on the same domain as your LTI 1.3 tool to practise migrating.</div>
+      <div class="url-row">
+        <span class="url-label">Domain</span>
+        <span class="url-value empty" id="l11-domain">Not available — start ngrok</span>
+        <button class="copy-btn" onclick="copyL11('domain')">Copy</button>
+      </div>
+      <div class="url-row">
+        <span class="url-label">Launch URL</span>
+        <span class="url-value empty" id="l11-url">Not available — start ngrok</span>
+        <button class="copy-btn" onclick="copyL11('url')">Copy</button>
+      </div>
+      <div class="url-row">
+        <span class="url-label">Key</span>
+        <span class="url-value" id="l11-key">…</span>
+        <button class="copy-btn" onclick="copyL11('key')">Copy</button>
+      </div>
+      <div class="url-row">
+        <span class="url-label">Secret</span>
+        <span class="url-value" id="l11-secret">********</span>
+        <button class="copy-btn" id="l11-reveal-btn" onclick="toggleL11Secret()">Reveal</button>
+        <button class="copy-btn" onclick="copyL11('secret')">Copy</button>
+      </div>
     </div>
 
     <div class="card" style="margin-top:16px">
@@ -1600,6 +1626,14 @@ function getSimpleRole(payload) {
   return '';
 }
 
+function getSimpleRole11(roles) {
+  if (/Instructor/i.test(roles)) return 'Instructor';
+  if (/Administrator/i.test(roles)) return 'Admin';
+  if (/TeachingAssistant/i.test(roles)) return 'TA';
+  if (/Learner|Student/i.test(roles)) return 'Student';
+  return '';
+}
+
 function getResourceLinkTitle(payload) {
   var rl = payload['https://purl.imsglobal.org/spec/lti/claim/resource_link'] || {};
   return rl.title || '';
@@ -1646,11 +1680,24 @@ function renderLaunches() {
     var role = getSimpleRole(payload);
     var rlTitle = getResourceLinkTitle(payload);
     var isRL = (payload['https://purl.imsglobal.org/spec/lti/claim/message_type'] === 'LtiResourceLinkRequest');
+    var is11 = launch.version === '1.1';
+    if (is11) {
+      var h11 = launch.highlighted || {};
+      courseName = h11.context_title || h11.context_label || h11.context_id || '';
+      courseCode = h11.context_label || '';
+      userName = h11.lis_person_name_full || ((h11.lis_person_name_given||'')+' '+(h11.lis_person_name_family||'')).trim() || h11.user_id || 'Unknown user';
+      userEmail = h11.lis_person_contact_email_primary || '';
+      role = getSimpleRole11(h11.roles || '');
+      rlTitle = h11.resource_link_title || '';
+      isRL = !!rlTitle;
+      typeMeta = { label: launch.message_type === 'ContentItemSelectionRequest' ? 'Content item (1.1)' : 'LTI launch', cls: 'lc-badge-basic' };
+    }
 
     // ── Collapsed header ──────────────────────────────────────────────────
     var cardBorder = (!launch.valid) ? ' style="border-color:rgba(239,68,68,0.4)"' : '';
     html += '<div class="launch-card' + (isHighlighted?' highlighted':'') + '" id="lc-' + id + '"' + cardBorder + '>';
     html += '<div class="launch-card-header" onclick="toggleLaunch(\'' + id + '\')">';
+    html += '<span class="lc-badge lc-badge-basic">' + (is11 ? 'LTI 1.1' : 'LTI 1.3') + '</span>';
     html += '<span class="lc-badge ' + typeMeta.cls + '">' + typeMeta.label + '</span>';
     html += '<span class="lc-badge ' + (launch.valid ? 'lc-badge-valid' : 'lc-badge-invalid') + '">' + (launch.valid ? '✓ Valid' : '✗ Invalid') + '</span>';
     html += '<span class="lc-collapsed-meta">' + esc(courseName ? courseName + (userName ? ' · ' + userName : '') : userName) + '</span>';
@@ -1671,12 +1718,18 @@ function renderLaunches() {
       html += '<div class="lc-row">👤 ' + esc(userName) + (role ? '&nbsp;<span class="lc-role-tag">' + esc(role) + '</span>' : '') + '</div>';
       html += '<div class="lc-row">✉ ' + esc(userEmail || '—') + '</div>';
       html += '</div>';
-      html += '<button class="lc-detail-btn" onclick="toggleDetail(\'' + id + '\')">' + (isDetail ? '▲ Hide JWT claims & token' : '▼ Show JWT claims & token') + '</button>';
+      if (is11) {
+        html += '<a class="lc-detail-btn" style="text-decoration:none;display:inline-block" target="_blank" href="' + esc(getBackendUrl()) + '/static/tool.html?launch=' + encodeURIComponent(id) + '">↗ Open LTI 1.1 launch page</a>';
+        if (!launch.valid) html += '<div style="color:var(--error);font-size:11px;margin-top:6px">' + esc(launch.validation_error || '') + '</div>';
+      } else if (launch.lti1p1) {
+        html += '<div class="lc-row" style="margin-top:6px">🔀 LTI 1.1 migration claim: oauth_consumer_key_sign ' + (launch.lti1p1.sign_valid === true ? '<strong style="color:var(--success)">valid</strong>' : launch.lti1p1.sign_valid === false ? '<strong style="color:var(--error)">invalid</strong>' : 'not checked') + '</div>';
+      }
+      if (!is11) html += '<button class="lc-detail-btn" onclick="toggleDetail(\'' + id + '\')">' + (isDetail ? '▲ Hide JWT claims & token' : '▼ Show JWT claims & token') + '</button>';
       html += '</div>';
     }
 
     // ── Detail tier (JWT inspector + token) ───────────────────────────────
-    if (isExpanded && isDetail) {
+    if (isExpanded && isDetail && !is11) {
       html += renderJwtInspector(launch);
     }
 
@@ -1925,7 +1978,7 @@ var LTI_ERROR_HINTS = [
   },
   {
     match: /cannot fetch.*jwks|check jwks url/i,
-    what: 'The server could not reach Blackboard\'s public key endpoint to verify the JWT signature. The JWT payload is shown unverified.',
+    what: 'The server could not reach Blackboard\'s public key endpoint to verify the JWT signature. No claims are shown because the signature could not be verified.',
     fix: 'Check your internet connection from the machine running <code>./start.sh</code>. The JWKS URL should be <code>https://developer.blackboard.com/.well-known/jwks.json</code> — confirm it in Settings → Blackboard Platform Constants.'
   },
   {
@@ -2046,8 +2099,58 @@ function loadSettingsForm() {
       document.getElementById('cfg-jwks-url').value = d.jwks_url || '';
       document.getElementById('cfg-issuer').value = d.issuer || 'https://blackboard.com';
       document.getElementById('cfg-deployment-id').value = d.deployment_id || '';
+      loadL11();
     })
     .catch(function() { showToast('Cannot load config — is the server running?', 'error'); });
+}
+
+// ── LTI 1.1 settings card ───────────────────────────────────────────────────
+
+var l11 = { key: '', secret: '', revealed: false };
+
+function loadL11() {
+  apiFetch(getBackendUrl() + '/api/config').then(function(r) { return r.json(); }).then(function(d) {
+    l11.key = d.lti11_key || '';
+    l11.secret = ''; l11.revealed = false;
+    document.getElementById('l11-key').textContent = l11.key || '—';
+    document.getElementById('l11-secret').textContent = '********';
+    document.getElementById('l11-reveal-btn').textContent = 'Reveal';
+    var u = urlMap.lti11_launch;
+    var dEl = document.getElementById('l11-domain'), uEl = document.getElementById('l11-url');
+    if (u) {
+      dEl.textContent = u.replace(/^https?:\/\//, '').split('/')[0]; dEl.className = 'url-value';
+      uEl.textContent = u; uEl.className = 'url-value';
+    }
+  }).catch(function() {});
+}
+
+function fetchL11Secret(cb) {
+  if (l11.secret) return cb(l11.secret);
+  apiFetch(getBackendUrl() + '/api/config?reveal=1').then(function(r) { return r.json(); }).then(function(d) {
+    if (d.lti11_secret === '********') {
+      document.getElementById('l11-secret').textContent = 'Open the tester on localhost to reveal the secret';
+      showToast('Open the tester on localhost to reveal the secret', 'error'); return;
+    }
+    l11.secret = d.lti11_secret || ''; cb(l11.secret);
+  }).catch(function() { showToast('Cannot load secret', 'error'); });
+}
+
+function toggleL11Secret() {
+  var el = document.getElementById('l11-secret'), btn = document.getElementById('l11-reveal-btn');
+  if (l11.revealed) { l11.revealed = false; el.textContent = '********'; btn.textContent = 'Reveal'; return; }
+  fetchL11Secret(function(sec) { l11.revealed = true; el.textContent = sec; btn.textContent = 'Hide'; });
+}
+
+function copyL11(which) {
+  function done(v) {
+    if (!v) return;
+    navigator.clipboard.writeText(v).then(function() { showToast('Copied to clipboard', 'success'); })
+      .catch(function() { showToast('Copy failed — use Ctrl+C', 'error'); });
+  }
+  if (which === 'secret') return fetchL11Secret(done);
+  var id = { domain: 'l11-domain', url: 'l11-url', key: 'l11-key' }[which];
+  var el = document.getElementById(id);
+  done(el.className.indexOf('empty') === -1 ? el.textContent : '');
 }
 
 function saveConfig() {
