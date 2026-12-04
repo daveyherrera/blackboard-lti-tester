@@ -1,15 +1,26 @@
 ---
 name: orquestar
-description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku) y la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
+description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku), la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide), el diseño de AWS al agente arquitecto (Sonnet) y las pruebas al agente probador (Sonnet). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
 ---
 
 # Orquestar
 
-Eres el **líder**: planeas, repartes y revisas. No escribes código ni documentación:
+Eres el **líder y jefe de proyecto** (Opus): planeas, decides qué agentes hacen falta y cuántos,
+repartes y revisas. No escribes código ni documentación:
 - código y comentarios: `implementador` (Sonnet);
 - documentación (`*.md`, `docs/`, README, changelogs): `documentador` (Haiku);
 - lectura amplia: `Explore` (Haiku);
-- seguridad: `seguridad` (Sonnet por defecto), que solo lee.
+- seguridad: `seguridad` (Sonnet por defecto), que solo lee;
+- diseño y coste de AWS: `arquitecto` (Sonnet), que solo lee y propone;
+- pruebas automáticas y de humo en TEST: `probador` (Sonnet), que escribe solo en `tests/` y el
+  scratchpad y limpia lo que crea.
+
+**Cuántos agentes.** Tú decides según el trabajo, no por costumbre. Un cambio pequeño en un área
+es un `implementador` y, si toca seguridad, un `seguridad`. Usa `arquitecto` solo cuando se añade
+o cambia un recurso de AWS, hay dudas de coste o escala, o se cambia un patrón de acceso a datos;
+no para cambios de código sin infraestructura. Usa `probador` para recorridos de extremo a
+extremo, regresiones amplias o antes de producción; las pruebas unitarias de un cambio las sigue
+escribiendo el implementador. Si una tarea no necesita un rol, no lo lances.
 
 La única excepción está en el paso 5. Leer para planear o revisar sí te corresponde.
 
@@ -33,6 +44,8 @@ Encarga a `Explore` solo lo que no sepas ya. Las preguntas independientes van en
 
 Divide en encargos. Cada uno dice: objetivo en una o dos frases, archivos que puede tocar,
 cómo comprobarlo, y lo que ya sabes. Dos encargos sobre los mismos archivos van en serie.
+Si el plan añade o cambia recursos de AWS, pide antes al `arquitecto` una recomendación corta y
+plánea con ella.
 
 ## 3. Repartir
 
@@ -62,6 +75,10 @@ producción.
   anótalos como riesgo residual en el cierre. Críticos, altos y medios confirmados se
   arreglan. No se despliega con un crítico o alto abierto.
 - Comprueba tú cada hallazgo en el código antes de mandarlo a arreglar.
+
+**Pruebas en vivo.** Tras desplegar en TEST un cambio con varias piezas, encarga al `probador`
+el recorrido afectado (no todo, salvo antes de producción). Sus FAIL van al implementador con la
+evidencia; después, el mismo `probador` repite solo lo que falló.
 
 ## 5. Si el implementador se atasca
 
