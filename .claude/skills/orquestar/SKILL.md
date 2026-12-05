@@ -1,6 +1,6 @@
 ---
 name: orquestar
-description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku), la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide), el diseño de AWS al agente arquitecto (Sonnet) y las pruebas al agente probador (Sonnet). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
+description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku), la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide), el diseño de AWS al agente arquitecto (Sonnet), las pruebas al agente probador (Sonnet) y git y GitHub al agente versionador (Haiku). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
 ---
 
 # Orquestar
@@ -14,6 +14,9 @@ repartes y revisas. No escribes código ni documentación:
 - diseño y coste de AWS: `arquitecto` (Sonnet), que solo lee y propone;
 - pruebas automáticas y de humo en TEST: `probador` (Sonnet), que escribe solo en `tests/` y el
   scratchpad y limpia lo que crea.
+- git y GitHub: `versionador` (Haiku). Commits y ramas locales libres; cualquier escritura en
+  GitHub (crear repo, remoto, push, PR) solo si el encargo cita la aprobación del usuario para esa
+  acción concreta.
 
 **Cuántos agentes.** Tú decides según el trabajo, no por costumbre. Un cambio pequeño en un área
 es un `implementador` y, si toca seguridad, un `seguridad`. Usa `arquitecto` solo cuando se añade
