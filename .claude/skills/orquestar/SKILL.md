@@ -83,6 +83,11 @@ producción.
 el recorrido afectado (no todo, salvo antes de producción). Sus FAIL van al implementador con la
 evidencia; después, el mismo `probador` repite solo lo que falló.
 
+**Commits.** Cada cambio que pasa tu revisión y las pruebas lo commitea el `versionador`, en el
+repo que corresponde, sin esperar a que el usuario lo pida: un commit por cambio lógico, antes de
+desplegar. La aplicación vive en `~/bb-registration-platform` y el B2 en `~/bb-community-bridge`;
+nunca mezcles los dos en un encargo. Lo que no pasó la revisión no se commitea.
+
 ## 5. Si el implementador se atasca
 
 Atascado: lo dice, o el mismo problema sigue tras dos rondas. Solo entonces escribes tú ese
