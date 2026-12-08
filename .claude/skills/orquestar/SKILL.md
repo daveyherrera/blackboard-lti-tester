@@ -1,6 +1,6 @@
 ---
 name: orquestar
-description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku), la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide), el diseño de AWS al agente arquitecto (Sonnet), las pruebas al agente probador (Sonnet) y git y GitHub al agente versionador (Haiku). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
+description: Forma de trabajar en tareas grandes o que tocan varios archivos. Claude actúa como líder que planea, reparte y revisa, y delega la exploración al agente Explore (Haiku), la escritura de código al agente implementador (Sonnet), la documentación al agente documentador (Haiku), la revisión de seguridad al agente seguridad (Sonnet, u Opus cuando el riesgo lo pide), los ataques en vivo al agente dr-malito (Sonnet), el diseño de AWS al agente arquitecto (Sonnet), las pruebas al agente probador (Sonnet) y git y GitHub al agente versionador (Haiku). Úsala siempre que el usuario pida una tarea grande, un cambio en varios archivos, una funcionalidad nueva, una refactorización o una migración, aunque no mencione esta habilidad.
 ---
 
 # Orquestar
@@ -10,7 +10,9 @@ repartes y revisas. No escribes código ni documentación:
 - código y comentarios: `implementador` (Sonnet);
 - documentación (`*.md`, `docs/`, README, changelogs): `documentador` (Haiku);
 - lectura amplia: `Explore` (Haiku);
-- seguridad: `seguridad` (Sonnet por defecto), que solo lee;
+- seguridad: `seguridad` (Sonnet por defecto), que revisa leyendo y, en el ciclo Dr Malito,
+  parchea lo que Dr Malito rompió;
+- ataques en vivo contra TEST: `dr-malito` (Sonnet), que intenta romper la aplicación y reporta;
 - diseño y coste de AWS: `arquitecto` (Sonnet), que solo lee y propone;
 - pruebas automáticas y de humo en TEST: `probador` (Sonnet), que escribe solo en `tests/` y el
   scratchpad y limpia lo que crea.
@@ -87,6 +89,30 @@ evidencia; después, el mismo `probador` repite solo lo que falló.
 repo que corresponde, sin esperar a que el usuario lo pida: un commit por cambio lógico, antes de
 desplegar. La aplicación vive en `~/bb-registration-platform` y el B2 en `~/bb-community-bridge`;
 nunca mezcles los dos en un encargo. Lo que no pasó la revisión no se commitea.
+
+## Ciclo Dr Malito
+
+Cuando el usuario pida poner a prueba la seguridad (o antes de producción, si lo pide):
+
+1. **Ataque.** Lanza `dr-malito` con el alcance (qué superficies), el scratchpad y lo que cambió
+   desde su última pasada. Lo que ya está en su lista de "ya sabido" no se reabre.
+2. **Comprobar.** Cada hallazgo **ROTO** lo compruebas tú en el código antes de nada. Lo que no
+   se sostiene vuelve a Dr Malito con el porqué.
+3. **Parche.** Cada hallazgo confirmado (crítico, alto o medio) va a `seguridad` en modo parche,
+   un encargo por repo y área, con la prueba de Dr Malito y los archivos que puede tocar.
+4. **Revisar y desplegar.** Revisas el diff, corres la suite, el `versionador` commitea, y
+   despliegas en TEST (el B2 en la POC, siguiendo el procedimiento con copia de la configuración).
+5. **Reintento.** Al mismo `dr-malito` (SendMessage), "ronda de reintento" con solo lo parcheado.
+   Si sigue roto, vuelve al mismo `seguridad` con lo que encontró Dr Malito. Como máximo tres
+   vueltas por hallazgo; después lo llevas al usuario con lo que se intentó.
+6. **Recorrido completo.** Cuando Dr Malito diga **NO ROTO** (o solo queden bajos), el `probador`
+   hace el recorrido de extremo a extremo completo en TEST (alta, LTI 1.3 y 1.1, migración,
+   placements, ventanas, reset, clase de ejemplo, dashboard) para confirmar que los parches no
+   rompieron nada. Sus FAIL van al `seguridad` que hizo el parche, o al implementador si no
+   vienen de un parche.
+7. **Cerrar.** Al usuario: qué intentó Dr Malito, qué rompió, qué se parcheó y dónde, el resultado
+   del reintento, el resultado del probador, y el riesgo que queda. Nada de esto toca producción
+   ni GitHub sin su aprobación.
 
 ## 5. Si el implementador se atasca
 
