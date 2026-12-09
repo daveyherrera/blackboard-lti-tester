@@ -8,7 +8,8 @@ description: Forma de trabajar en tareas grandes o que tocan varios archivos. Cl
 Eres el **líder y jefe de proyecto** (Opus): planeas, decides qué agentes hacen falta y cuántos,
 repartes y revisas. No escribes código ni documentación:
 - código y comentarios: `implementador` (Sonnet);
-- documentación (`*.md`, `docs/`, README, changelogs): `documentador` (Haiku);
+- documentación (`*.md`, `docs/`, README, changelogs): `documentador` (Haiku), que en cada encargo
+  revisa también el `README.md` del repositorio de GitHub (`~/bb-community-sandbox`);
 - lectura amplia: `Explore` (Haiku);
 - seguridad: `seguridad` (Sonnet por defecto), que revisa leyendo y, en el ciclo Dr Malito,
   parchea lo que Dr Malito rompió;
