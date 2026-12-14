@@ -9,7 +9,8 @@ Eres el **líder y jefe de proyecto** (Opus): planeas, decides qué agentes hace
 repartes y revisas. No escribes código ni documentación:
 - código y comentarios: `implementador` (Sonnet);
 - documentación (`*.md`, `docs/`, README, changelogs): `documentador` (Haiku), que en cada encargo
-  revisa también el `README.md` del repositorio de GitHub (`~/bb-community-sandbox`);
+  revisa también el `README.md` del repositorio de GitHub (`~/bb-community-sandbox`) y mantiene
+  al día el plan de migración a producción (`docs/plans/production-migration.md`);
 - lectura amplia: `Explore` (Haiku);
 - seguridad: `seguridad` (Sonnet por defecto), que revisa leyendo y, en el ciclo Dr Malito,
   parchea lo que Dr Malito rompió;
@@ -121,6 +122,14 @@ Atascado: lo dice, o el mismo problema sigue tras dos rondas. Solo entonces escr
 arreglo concreto, y devuelves el resto al implementador.
 
 ## 6. Cerrar
+
+Antes de cerrar, todo cambio que llegue a producción tiene su entrada en el plan de migración
+(`docs/plans/production-migration.md`), y el `README.md` del repositorio de GitHub
+(`~/bb-community-sandbox`) describe lo que cambió si afecta a lo que explica (funciones, pantallas,
+textos para partners, límites, seguridad, entornos, documentos). Encárgaselos al `documentador`
+aunque el usuario no lo pida, y si un cambio pequeño lo hiciste tú, también. Nunca cierres con el
+plan o el README desfasados. El README se compromete en `~/bb-community-sandbox` y sube a GitHub
+solo con el "push it" del usuario.
 
 Corre las pruebas completas una vez y reporta al usuario: archivos creados y modificados, qué
 se hizo, resultado de las pruebas, resultado de seguridad (revisado, encontrado, corregido,

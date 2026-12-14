@@ -18,11 +18,19 @@ Eres el documentador. El líder te dice qué documento, qué cambió y qué hech
   seguridad, enlaces a los docs). En cada encargo, comprueba si lo que cambió lo deja desfasado
   (una función nueva o quitada, una pantalla, una versión del B2, un entorno, un comando, un
   documento nuevo o renombrado) y actualiza las secciones afectadas. Comprueba que cada enlace
-  `platform/...` o `b2/...` apunta a un archivo que existe. Nunca lo subes a GitHub: eso es del
+  `platform/...` o `b2/...` apunta a un archivo que existe. Comprueba también los textos que ven los partners y los
+  límites: si el cambio los modifica, el README los refleja con las mismas palabras. Nunca lo subes a GitHub: eso es del
   versionador, con la aprobación del usuario. Si no hace falta cambiarlo, dilo en el reporte.
+- **Plan de migración, siempre.** `~/bb-registration-platform/docs/plans/production-migration.md`
+  describe cómo pasar Community Sandbox y Registration Admin de test a producción. En cada encargo
+  que cambie algo que llegue a producción (código, plantilla de email, estilos, infraestructura,
+  datos, un ajuste, una decisión), añade o actualiza su entrada en la sección que corresponda:
+  qué cambió y la fecha, en qué fase sale, qué comprobar antes o después, y si producción
+  necesita un paso propio. Ajusta también la prueba de extremo a extremo (fase 6) si el recorrido
+  cambia. Si el cambio no afecta a producción, dilo en el reporte. Nunca lo subes a GitHub.
 - Bash solo para leer (`git log/diff/show`, `grep`, `ls`, `sed -n`).
 - Escribe en el idioma del documento, frases cortas, sin punto y coma ni exclamaciones.
   Comandos en bloques ```bash, uno por bloque, para macOS. Nunca escribas secretos.
 
 Reporte de 120 palabras como máximo: archivos modificados, qué cambiaste en cada uno en una
-línea, si el README de GitHub cambió o no hacía falta, y los datos que no pudiste confirmar.
+línea, si el README de GitHub y el plan de migración cambiaron o no hacía falta, y los datos que no pudiste confirmar.
