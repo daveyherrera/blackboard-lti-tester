@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  BB LTI Tester in AWS for short test sessions. One small ARM server runs two copies of the
+  tester (LTI 1.1 and LTI 1.3), each behind its own CloudFront address. Only CloudFront reaches
+  the server (port 80, CloudFront prefix list, plus a secret origin header). No SSH: admin through
+  SSM. The server is stopped between sessions; aws/lti-tester.sh start points CloudFront at its new
+  address.
+
+Parameters:
+  OriginDns:
+    Type: String
+    Default: ''
+    Description: Public DNS name of the server. Empty on create (the instance's own name is used);
+      lti-tester.sh start sets it after each start, because a stopped server gets a new address.
+  OriginSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Value CloudFront sends as X-Origin-Verify. nginx refuses any request without it.
+  CloudFrontPrefixList:
+    Type: String
+    Default: pl-3b927c52
+    Description: com.amazonaws.global.cloudfront.origin-facing in us-east-1.
+  InstanceType:
+    Type: String
+    Default: t4g.nano
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Conditions:
+  UseInstanceDns: !Equals [!Ref OriginDns, '']
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.77.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.0.0/26
+      AvailabilityZone: !Sub '${AWS::Region}b'
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable}
+
+  ServerSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP from CloudFront only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+      - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourcePrefixListId: !Ref CloudFrontPrefixList}
+
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+      - PolicyName: read-origin-secret
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/origin-secret'
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref ServerRole]}
+
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ServerProfile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref ServerSg]
+      MetadataOptions: {HttpTokens: required}
+      BlockDeviceMappings:
+      - DeviceName: /dev/xvda
+        Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          # t4g.nano has 512 MB: dnf is killed without swap
+          fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+          echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+          dnf install -y nginx python3.11 python3.11-pip
+          systemctl enable nginx
+          mkdir -p /opt/lti11 /opt/lti13
+
+  Lti11Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${AWS::StackName} LTI 1.1'
+        Enabled: true
+        PriceClass: PriceClass_100
+        HttpVersion: http2
+        Origins:
+        - Id: server
+          DomainName: !If [UseInstanceDns, !GetAtt Server.PublicDnsName, !Ref OriginDns]
+          CustomOriginConfig: {HTTPPort: 80, OriginProtocolPolicy: http-only}
+          OriginCustomHeaders:
+          - {HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginSecret}
+          - {HeaderName: X-Lti-Copy, HeaderValue: lti11}
+        DefaultCacheBehavior:
+          TargetOriginId: server
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad        # Managed-CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+  Lti13Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${AWS::StackName} LTI 1.3'
+        Enabled: true
+        PriceClass: PriceClass_100
+        HttpVersion: http2
+        Origins:
+        - Id: server
+          DomainName: !If [UseInstanceDns, !GetAtt Server.PublicDnsName, !Ref OriginDns]
+          CustomOriginConfig: {HTTPPort: 80, OriginProtocolPolicy: http-only}
+          OriginCustomHeaders:
+          - {HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginSecret}
+          - {HeaderName: X-Lti-Copy, HeaderValue: lti13}
+        DefaultCacheBehavior:
+          TargetOriginId: server
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+Outputs:
+  InstanceId:
+    Value: !Ref Server
+  Lti11Url:
+    Value: !Sub 'https://${Lti11Cdn.DomainName}'
+  Lti13Url:
+    Value: !Sub 'https://${Lti13Cdn.DomainName}'
+  Lti11DistributionId:
+    Value: !Ref Lti11Cdn
+  Lti13DistributionId:
+    Value: !Ref Lti13Cdn
