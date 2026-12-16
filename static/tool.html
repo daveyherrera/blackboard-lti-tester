@@ -712,8 +712,8 @@ function getLtiErrorHint(errorMsg, payload) {
     },
     {
       match: /invalid issuer|iss.*mismatch/i,
-      what: 'The JWT <code>iss</code> claim doesn\'t equal <code>https://blackboard.com</code>.',
-      fix: 'Confirm the Issuer in Settings is <code>https://blackboard.com</code>. Self-hosted Blackboard instances may use a different issuer — check with your admin.'
+      what: 'The JWT <code>iss</code> claim does not equal the Issuer in Settings.',
+      fix: 'Copy the <code>iss</code> value from the token into Settings, Issuer. Blackboard LMS SaaS sends <code>https://developer.blackboard.com</code>. Older or self-hosted sites may send <code>https://blackboard.com</code>.'
     },
     {
       match: /no.*kid|key.*not found|unknown kid/i,

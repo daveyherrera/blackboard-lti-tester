@@ -53,7 +53,7 @@ DEFAULT_CONFIG = {
     # These Blackboard values are constants — same for every deployment
     "oidc_auth_url": "https://developer.blackboard.com/api/v1/gateway/oidcauth",
     "jwks_url": "https://developer.blackboard.com/.well-known/jwks.json",
-    "issuer": "https://blackboard.com",
+    "issuer": "https://developer.blackboard.com",  # what Blackboard LMS SaaS sends as iss (verified on 4001.9.0, 2026-12-16)
     "token_url": "https://developer.blackboard.com/api/v1/gateway/oauth2/jwttoken",
     # LTI 1.1 provider credentials — generated at first startup if empty
     "lti11_key": "",
@@ -587,7 +587,7 @@ async def validate_lti_jwt(
     if not signing_key:
         return False, {}, f"No JWKS key found for kid={kid!r}"
 
-    issuer = config.get("issuer", "https://blackboard.com")
+    issuer = config.get("issuer", "https://developer.blackboard.com")
     try:
         public_key = PyJWK.from_dict(signing_key).key
         payload = jwt.decode(
@@ -1461,7 +1461,7 @@ async def api_deep_link_response(request: Request):
     now = int(time.time())
     claims = {
         "iss": config.get("client_id"),
-        "aud": config.get("issuer", "https://blackboard.com"),
+        "aud": config.get("issuer", "https://developer.blackboard.com"),
         "iat": now,
         "exp": now + 600,
         "nonce": secrets.token_urlsafe(16),

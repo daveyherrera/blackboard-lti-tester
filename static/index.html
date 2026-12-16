@@ -1206,7 +1206,7 @@ nav { flex: 1; padding: 10px 8px; }
       <div class="form-hint" style="margin-bottom:12px">These values are the same for every Blackboard deployment and cannot be changed.</div>
       <div class="form-group">
         <label class="form-label">Issuer</label>
-        <input class="form-input" id="cfg-issuer" type="text" readonly value="https://blackboard.com" style="opacity:0.6;cursor:default">
+        <input class="form-input" id="cfg-issuer" type="text" value="https://developer.blackboard.com">
       </div>
       <div class="form-group">
         <label class="form-label">OIDC Auth URL</label>
@@ -2003,8 +2003,8 @@ var LTI_ERROR_HINTS = [
   },
   {
     match: /invalid issuer|iss.*mismatch/i,
-    what: 'The JWT <code>iss</code> (issuer) claim does not equal <code>https://blackboard.com</code>.',
-    fix: 'Confirm the Issuer in Settings → Blackboard Platform Constants is <code>https://blackboard.com</code>. If you are connecting to a self-hosted Blackboard instance, the issuer may differ — check with your admin.'
+    what: 'The JWT <code>iss</code> (issuer) claim does not equal the Issuer in Settings.',
+    fix: 'Copy the <code>iss</code> value from the token into Settings → Issuer. Blackboard LMS SaaS sends <code>https://developer.blackboard.com</code>. Older or self-hosted sites may send <code>https://blackboard.com</code>.'
   },
   {
     match: /deployment.?id/i,
@@ -2097,7 +2097,7 @@ function loadSettingsForm() {
       document.getElementById('cfg-client-id').value = d.client_id || '';
       document.getElementById('cfg-oidc-url').value = d.oidc_auth_url || '';
       document.getElementById('cfg-jwks-url').value = d.jwks_url || '';
-      document.getElementById('cfg-issuer').value = d.issuer || 'https://blackboard.com';
+      document.getElementById('cfg-issuer').value = d.issuer || 'https://developer.blackboard.com';
       document.getElementById('cfg-deployment-id').value = d.deployment_id || '';
       loadL11();
     })
