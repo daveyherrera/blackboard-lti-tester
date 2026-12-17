@@ -573,12 +573,20 @@ function renderTool() {
     html += '<div class="card" style="margin-bottom:20px">';
     html += '<div class="card-header"><div class="card-icon">🔗</div><div><div class="card-title">Send Deep Link Response</div><div class="card-subtitle">Build content items and return them to Blackboard</div></div></div>';
     html += '<div class="card-body">';
+    // Offer only the content item types this launch accepts (deep_linking_settings.accept_types).
+    // Blackboard LMS 4001.9.0 sends ["ltiResourceLink", "link"]; an item of any other type is dropped silently.
+    var dlSettings = payload['https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings'] || {};
+    var accepted = Array.isArray(dlSettings.accept_types) ? dlSettings.accept_types : null;
+    var dlTypes = ['ltiResourceLink','link','html'].filter(function(t){ return !accepted || accepted.indexOf(t) !== -1; });
+    if (!dlTypes.length) dlTypes = ['ltiResourceLink'];
+    if (dlTypes.indexOf(dlContentType) === -1) dlContentType = dlTypes[0];
     html += '<div class="dl-type-select">';
-    ['ltiResourceLink','link','html'].forEach(function(t){
+    dlTypes.forEach(function(t){
       var label = {ltiResourceLink:'LTI Resource Link',link:'External URL',html:'HTML Embed'}[t];
       html += '<button class="dl-type-btn' + (t===dlContentType?' active':'') + '" data-dltype="' + t + '" onclick="setDlType(\'' + t + '\')">' + label + '</button>';
     });
     html += '</div>';
+    if (accepted) html += '<div style="font-size:12px;color:var(--muted, #94a3b8);margin:-4px 0 12px">Blackboard accepts: ' + accepted.map(esc).join(', ') + '</div>';
     html += '<div id="dl-fields"></div>';
     html += '<button class="btn btn-primary" onclick="sendDeepLink()" style="margin-top:4px">Send Deep Link Response</button>';
     html += '<div id="dl-result"></div>';
