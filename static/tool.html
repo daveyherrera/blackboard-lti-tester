@@ -262,6 +262,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
 .dl-type-btn.active { border-color: var(--purple); background: rgba(168,85,247,0.15); color: var(--purple-text); }
 #dl-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 0 16px; }
 #dl-fields .form-row:first-child, #dl-fields .form-row:has(#dl-url) { grid-column: 1 / -1; }
+#dl-fields .form-row.check-row { grid-column: 1 / -1; }
+.check-row label { display: flex; align-items: center; gap: 10px; cursor: pointer; text-transform: none; letter-spacing: normal; font-size: 15px; color: var(--text, #e2e8f0); }
+.check-row input[type=checkbox] { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent); }
+.check-row .hint { font-size: 13px; color: var(--muted); margin: 2px 0 0 28px; }
 
 /* ── Exchanges ── */
 .exchange-inline { margin-top: 18px; }
@@ -1111,14 +1115,14 @@ function renderDlFields() {
     html += '<div style="font-size:11px;color:var(--muted);margin-top:4px">⚠ Do NOT use an external URL here (e.g. google.com). Blackboard maps this URI back to a registered placement — any other URL creates a broken link with "placement has been deleted".</div>';
     html += '</div>';
     html += '<div class="form-row"><label>Custom Params (key=value, one per line)</label><input type="text" id="dl-custom" placeholder="param1=value1"></div>';
-    html += '<div class="form-row"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="dl-newwin" style="width:auto"> Open in a new window <span style="color:var(--muted);font-size:12px;font-weight:400">— sends <code>window: {targetName: "_blank"}</code>; unchecked sends <code>iframe</code></span></label></div>';
+    html += '<div class="form-row check-row"><label for="dl-newwin"><input type="checkbox" id="dl-newwin"> Open in a new window</label><div class="hint">Ticked sends <code>window: {targetName: "_blank"}</code>. Unticked sends <code>iframe</code>, to open inside the page.</div></div>';
   } else if (dlContentType === 'link') {
     html += '<div class="form-row"><label>Title</label><input type="text" id="dl-title" placeholder="External Resource"></div>';
     html += '<div class="form-row"><label>URL <span style="color:var(--accent);font-size:11px;font-weight:400">— any web URL, not an LTI launch</span></label><input type="text" id="dl-url" placeholder="https://example.com"></div>';
     html += '<div class="form-row"><label>Icon URL (optional)</label><input type="text" id="dl-icon" placeholder="https://..."></div>';
     html += '<div class="form-row"><label>Icon width (optional)</label><input type="number" min="1" id="dl-icon-w" placeholder="50"></div>';
     html += '<div class="form-row"><label>Icon height (optional)</label><input type="number" min="1" id="dl-icon-h" placeholder="50"></div>';
-    html += '<div class="form-row"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="dl-newwin" style="width:auto"> Open in a new window <span style="color:var(--muted);font-size:12px;font-weight:400">— sends <code>window: {targetName: "_blank"}</code>; unchecked sends <code>iframe</code></span></label></div>';
+    html += '<div class="form-row check-row"><label for="dl-newwin"><input type="checkbox" id="dl-newwin"> Open in a new window</label><div class="hint">Ticked sends <code>window: {targetName: "_blank"}</code>. Unticked sends <code>iframe</code>, to open inside the page.</div></div>';
   } else if (dlContentType === 'html') {
     html += '<div class="form-row"><label>Title</label><input type="text" id="dl-title" placeholder="HTML Embed"></div>';
     html += '<div class="form-row"><label>HTML</label><input type="text" id="dl-html-val" placeholder="<p>Hello from Deep Linking!</p>"></div>';
