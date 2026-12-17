@@ -604,15 +604,48 @@ function renderTool() {
   if (!hasAgs) {
     gr = unavailHtml('📊', 'Grades (AGS)', 'This launch has no Assignment and Grade Services endpoint claim.<br>Ensure the placement has the correct scopes.');
   } else {
+    var scopes = Array.isArray(agsEp.scope) ? agsEp.scope : [];
+    var AGS = 'https://purl.imsglobal.org/spec/lti-ags/scope/';
+    agsClaim = agsEp; agsLearner = !isPriv; agsSelected = agsEp.lineitem || ''; agsItems = [];
+    var canCreate = !agsLearner && !!agsEp.lineitems && scopes.indexOf(AGS + 'lineitem') !== -1;
     var li = '<div class="card-body"><ul class="li-list">';
     if (agsEp.lineitem) li += '<li><span class="li-label">Line item (this launch)</span><span class="li-url">' + esc(agsEp.lineitem) + '</span></li>';
     if (agsEp.lineitems) li += '<li><span class="li-label">Line items (container)</span><span class="li-url">' + esc(agsEp.lineitems) + '</span></li>';
-    (Array.isArray(agsEp.scope) ? agsEp.scope : []).forEach(function(s) {
-      li += '<li><span class="li-label">Scope</span><span class="li-url">' + esc(s) + '</span></li>';
-    });
+    li += '<li><span class="li-label">Scopes</span><span class="li-url">' + (scopes.length ? scopes.map(function(x){ return esc(x.replace(AGS, '')); }).join(', ') : 'none') + '</span></li>';
     if (!agsEp.lineitem && !agsEp.lineitems) li += '<li>The endpoint claim carries no line item URLs.</li>';
-    li += '</ul></div>';
-    var sf = '<div class="card-body"><div class="form-cols">';
+    else if (!agsEp.lineitem) li += '<li class="hint">No <code>lineitem</code> in this launch: the link has no single line item. Pick or create one below.</li>';
+    li += '</ul>';
+    if (agsLearner) {
+      li += '<div class="hint">Learner launch: line items can only be listed or created by an instructor. Scores go to this link\'s own line item.</div>';
+    } else {
+      li += '<div class="btn-row"><button class="btn btn-secondary btn-sm" id="ags-load" onclick="loadLineItems()"' + (agsEp.lineitems ? '' : ' disabled') + '>Load line items</button></div>';
+      li += '<div id="ags-li-result" aria-live="polite"></div>';
+      li += '<div class="exchange-inline-title" style="margin-top:14px">Create line item</div>';
+      if (canCreate) {
+        li += '<div class="form-cols">';
+        li += '<div class="form-row"><label for="ags-new-label">Label</label><input type="text" id="ags-new-label" placeholder="Quiz 1"></div>';
+        li += '<div class="form-row"><label for="ags-new-max">Score maximum</label><input type="number" id="ags-new-max" min="1" value="100"></div>';
+        li += '<div class="form-row"><label for="ags-new-rid">Resource ID (optional)</label><input type="text" id="ags-new-rid"></div>';
+        li += '<div class="form-row"><label for="ags-new-tag">Tag (optional)</label><input type="text" id="ags-new-tag"></div></div>';
+        li += '<button class="btn btn-primary btn-sm" id="ags-create" onclick="createLineItem()">Create line item</button>';
+      } else {
+        li += '<div class="hint" id="ags-create-off">Create is off: ' + (agsEp.lineitems ? 'the claim\'s scopes do not include the (non read-only) <code>lineitem</code> scope.' : 'the claim has no <code>lineitems</code> URL.') + '</div>';
+      }
+      li += '<div id="ags-create-result" aria-live="polite"></div>';
+    }
+    li += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="ags-li-exchanges"></div></div></div>';
+    var sf = '<div class="card-body">';
+    sf += '<div class="form-row"><label>Target line item</label><div class="kv"><span class="mono" id="ags-target" aria-live="polite"></span></div></div>';
+    sf += '<div class="form-cols">';
+    if (agsLearner) {
+      sf += '<div class="form-row"><label>User</label><div class="mono" id="ags-user-shown"></div><div class="hint">Learners can only score themselves; the server uses the launch <code>sub</code>.</div></div>';
+    } else {
+      sf += '<div class="form-row"><label for="ags-user-select">User (from roster)</label><select id="ags-user-select" onchange="this.dataset.touched=1;updateAgsUser()"></select></div>';
+      sf += '<div class="form-row"><label for="ags-user-text">Or type a user id</label><input type="text" id="ags-user-text" placeholder="LTI user id" oninput="updateAgsUser()"></div>';
+    }
+    sf += '</div>';
+    if (!agsLearner) sf += '<div class="hint">Score is posted for LTI user id: <span class="mono" id="ags-user-shown"></span></div>';
+    sf += '<div class="form-cols" style="margin-top:12px">';
     sf += '<div class="form-row"><label for="ags-score">Score (0–100)</label><input type="number" id="ags-score" min="0" max="100" value="85" step="1"></div>';
     sf += '<div class="form-row"><label for="ags-comment">Comment (optional)</label><input type="text" id="ags-comment" placeholder="Great work!" /></div>';
     sf += '<div class="form-row"><label for="ags-activity">Activity Progress</label><select id="ags-activity">';
@@ -621,10 +654,13 @@ function renderTool() {
     sf += '<div class="form-row"><label for="ags-grading">Grading Progress</label><select id="ags-grading">';
     ['NotReady','Failed','Pending','PendingManual','FullyGraded'].forEach(function(s){ sf += '<option' + (s==='FullyGraded'?' selected':'') + '>' + s + '</option>'; });
     sf += '</select></div></div>';
-    sf += '<button class="btn btn-primary" onclick="submitGrade()">Submit Grade</button>';
-    sf += '<div id="ags-result"></div>';
+    sf += '<div class="btn-row"><button class="btn btn-primary" id="ags-submit" onclick="submitGrade()">Submit Grade</button>';
+    if (!agsLearner) sf += '<button class="btn btn-secondary" id="ags-view" onclick="viewResults()">View results</button>';
+    sf += '</div>';
+    sf += '<div id="ags-result" aria-live="polite"></div>';
+    sf += '<div id="ags-results" aria-live="polite"></div>';
     sf += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="ags-exchanges"></div></div></div>';
-    gr = '<div class="panel-grid">' + cardHtml('📋', 'Line items', 'Endpoint from the launch claim', li) + cardHtml('📊', 'Submit Grade (AGS)', 'Assignment & Grades Service', sf) + '</div>';
+    gr = '<div class="panel-grid">' + cardHtml('📋', 'Line items', 'Choose the line item to score', li) + cardHtml('📊', 'Submit Grade (AGS)', 'Assignment & Grades Service', sf) + '</div>';
   }
 
   // ── Deep linking ──
@@ -700,6 +736,7 @@ function renderTool() {
 
   document.getElementById('main').innerHTML = html;
   if (dlShown) renderDlFields();
+  if (hasAgs) refreshAgsUsers();
   var decoded = document.getElementById('tool-tok-decoded');
   if (decoded) decoded.innerHTML = renderJwtDecoded(d.raw_token);
   if (rosterMembers) renderRosterTable();
@@ -856,6 +893,153 @@ function metaItem(label, valHtml) {
 
 // ── AGS ───────────────────────────────────────────
 
+var agsClaim = null, agsLearner = false, agsSelected = '', agsItems = [];
+
+function agsLastSeg(u) { return String(u || '').replace(/\/+$/, '').split('/').pop(); }
+
+function agsErr(el, data) {
+  var d = data && data.detail;
+  el.innerHTML = '<div class="result-box result-err">' + esc(typeof d === 'string' ? d : JSON.stringify(d || data, null, 2)) + '</div>';
+}
+
+function agsPost(path, body) {
+  return apiFetch(BACKEND_URL + path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(Object.assign({ launch_id: launchData.id }, body)),
+  }).then(function(r) { return r.json().then(function(data) { return { ok: r.ok, data: data }; }); });
+}
+
+// The line item a score or result call targets: the picked one, else the claim's own
+function agsTarget() { return agsSelected || (agsClaim && agsClaim.lineitem) || ''; }
+
+function agsUserId() {
+  var payload = (launchData && launchData.payload) || {};
+  if (agsLearner) return payload.sub || '';
+  var t = document.getElementById('ags-user-text');
+  if (t && t.value.trim()) return t.value.trim();
+  var sel = document.getElementById('ags-user-select');
+  return (sel && sel.value) || payload.sub || '';
+}
+
+function updateAgsUser() {
+  var u = agsUserId();
+  var el = document.getElementById('ags-user-shown');
+  if (el) el.textContent = u || 'none';
+  updateAgsTarget();
+}
+
+function updateAgsTarget() {
+  var t = agsTarget();
+  var el = document.getElementById('ags-target');
+  if (el) {
+    var label = '';
+    if (t === (agsClaim && agsClaim.lineitem)) label = "This link's line item: ";
+    agsItems.forEach(function(it) { if (it.id === t && it.label) label = (t === (agsClaim && agsClaim.lineitem) ? "This link's line item: " : '') + '"' + it.label + '" '; });
+    el.textContent = t ? label + t : 'None selected';
+  }
+  var sb = document.getElementById('ags-submit'); if (sb) sb.disabled = !t || !agsUserId();
+  var vb = document.getElementById('ags-view'); if (vb) vb.disabled = !t;
+}
+
+// Fill the user select from the roster (if fetched); default to the first Learner
+function refreshAgsUsers() {
+  var sel = document.getElementById('ags-user-select');
+  if (!sel) { updateAgsUser(); return; }
+  var payload = (launchData && launchData.payload) || {};
+  var prev = sel.value, html = '', firstLearner = '', n = 0;
+  (rosterMembers || []).forEach(function(m) {
+    if (!m.user_id) return;
+    var roles = rosterShortRoles(m);
+    var who = (typeof rosterName === 'function' ? rosterName(m) : '') || m.email || '';
+    if (who === '—') who = m.email || '';
+    if (!firstLearner && roles.indexOf('Learner') !== -1) firstLearner = m.user_id;
+    html += '<option value="' + esc(m.user_id) + '">' + esc((who ? who + ' · ' : '') + m.user_id + ' (' + (roles.join(', ') || 'no role') + ')') + '</option>';
+    n++;
+  });
+  if (payload.sub) html += '<option value="' + esc(payload.sub) + '">' + esc(payload.sub) + ' (you)</option>';
+  sel.innerHTML = html;
+  var want = (sel.dataset.touched && prev) || firstLearner || payload.sub || '';
+  if (want) sel.value = want;
+  updateAgsUser();
+}
+
+function renderLineItems() {
+  var el = document.getElementById('ags-li-result');
+  if (!el) return;
+  if (!agsItems.length) { el.innerHTML = '<div class="result-box">No line items returned.</div>'; return; }
+  var claimLi = agsClaim && agsClaim.lineitem;
+  var t = '<div class="table-wrap" tabindex="0" role="region" aria-label="Line items"><table class="roster-table" style="min-width:640px"><thead><tr><th scope="col">Use</th><th scope="col">Label</th><th scope="col">Line item id</th><th scope="col">Max</th><th scope="col">resourceLinkId</th><th scope="col">resourceId</th><th scope="col">Tag</th></tr></thead><tbody>';
+  agsItems.forEach(function(it, i) {
+    var mine = claimLi && it.id === claimLi;
+    t += '<tr><td><input type="radio" name="ags-pick" id="ags-pick-' + i + '" ' + (it.id === agsSelected ? 'checked ' : '') + 'onchange="pickLineItem(' + i + ')" aria-label="Select ' + esc(it.label || agsLastSeg(it.id)) + '"></td>'
+      + '<td>' + esc(it.label || '—') + (mine ? '<br><span class="hint">This link\'s line item</span>' : '') + '</td>'
+      + '<td class="mono" title="' + esc(it.id || '') + '">' + esc(agsLastSeg(it.id)) + ' <button class="btn btn-secondary btn-sm" onclick="copyText(agsItems[' + i + '].id, \'Line item URL copied\')">Copy URL</button></td>'
+      + '<td>' + esc(it.scoreMaximum != null ? it.scoreMaximum : '—') + '</td>'
+      + '<td class="mono">' + esc(it.resourceLinkId || '—') + '</td><td class="mono">' + esc(it.resourceId || '—') + '</td><td>' + esc(it.tag || '—') + '</td></tr>';
+  });
+  el.innerHTML = t + '</tbody></table></div>';
+}
+
+function pickLineItem(i) {
+  agsSelected = (agsItems[i] || {}).id || '';
+  updateAgsTarget();
+}
+
+function loadLineItems(quiet, thenSelect) {
+  if (!launchData || !agsClaim) return Promise.resolve();
+  var el = document.getElementById('ags-li-result');
+  if (el && !quiet) el.innerHTML = '<div class="result-box">Loading line items…</div>';
+  return agsPost('/api/ags/lineitems', {}).then(function(res) {
+    if (!res.ok) { if (el) agsErr(el, res.data); return; }
+    var d = res.data.lineitems;
+    agsItems = Array.isArray(d) ? d : (d && Array.isArray(d.lineitems) ? d.lineitems : []);
+    if (thenSelect) agsSelected = thenSelect;
+    renderLineItems();
+    updateAgsTarget();
+    renderExchanges('ags-li-exchanges', res.data.exchanges || []);
+  }).catch(function(e) { if (el) el.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
+}
+
+function createLineItem() {
+  if (!launchData) return;
+  var resEl = document.getElementById('ags-create-result');
+  var label = document.getElementById('ags-new-label').value.trim();
+  var max = parseFloat(document.getElementById('ags-new-max').value);
+  if (!label) { resEl.innerHTML = '<div class="result-box result-err">Enter a label.</div>'; return; }
+  if (!(max > 0)) { resEl.innerHTML = '<div class="result-box result-err">Score maximum must be above 0.</div>'; return; }
+  var body = { label: label, scoreMaximum: max };
+  var rid = document.getElementById('ags-new-rid').value.trim(), tag = document.getElementById('ags-new-tag').value.trim();
+  if (rid) body.resourceId = rid;
+  if (tag) body.tag = tag;
+  resEl.innerHTML = '<div class="result-box">Creating…</div>';
+  agsPost('/api/ags/create-lineitem', body).then(function(res) {
+    if (!res.ok) { agsErr(resEl, res.data); return; }
+    resEl.innerHTML = '<div class="result-box result-ok">Created "' + esc(res.data.label || label) + '"</div>';
+    renderExchanges('ags-li-exchanges', res.data.exchanges || []);
+    return loadLineItems(true, res.data.id || '');
+  }).catch(function(e) { resEl.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
+}
+
+function viewResults() {
+  if (!launchData) return;
+  var t = agsTarget(), el = document.getElementById('ags-results');
+  if (!t) return;
+  el.innerHTML = '<div class="result-box">Loading results…</div>';
+  agsPost('/api/ags/results', { lineitem_url: t }).then(function(res) {
+    if (!res.ok) { agsErr(el, res.data); return; }
+    var d = res.data.results;
+    var rows = Array.isArray(d) ? d : (Array.isArray(res.data) ? res.data : []);
+    renderExchanges('ags-exchanges', res.data.exchanges || []);
+    if (!rows.length) { el.innerHTML = '<div class="result-box">No results for this line item.</div>'; return; }
+    var h = '<div class="table-wrap" tabindex="0" role="region" aria-label="Results"><table class="roster-table" style="min-width:480px"><thead><tr><th scope="col">userId</th><th scope="col">resultScore</th><th scope="col">resultMaximum</th><th scope="col">comment</th></tr></thead><tbody>';
+    rows.forEach(function(r) {
+      h += '<tr><td class="mono">' + esc(r.userId || '—') + '</td><td>' + esc(r.resultScore != null ? r.resultScore : '—') + '</td><td>' + esc(r.resultMaximum != null ? r.resultMaximum : '—') + '</td><td>' + esc(r.comment || '—') + '</td></tr>';
+    });
+    el.innerHTML = h + '</tbody></table></div>';
+  }).catch(function(e) { el.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
+}
+
 function submitGrade() {
   if (!launchData) return;
   var score = parseFloat(document.getElementById('ags-score').value);
@@ -863,18 +1047,19 @@ function submitGrade() {
   var activity = document.getElementById('ags-activity').value;
   var grading = document.getElementById('ags-grading').value;
   var resEl = document.getElementById('ags-result');
+  var target = agsTarget();
+  if (!target) { resEl.innerHTML = '<div class="result-box result-err">Select a line item first.</div>'; return; }
   resEl.innerHTML = '<div class="result-box">Submitting…</div>';
-  var payload = launchData.payload || {};
   var body = {
     launch_id: launchData.id,
-    userId: payload.sub || '',
+    lineitem_url: target,
+    userId: agsUserId(),
     scoreGiven: score,
     scoreMaximum: 100,
     activityProgress: activity,
     gradingProgress: grading,
   };
   if (comment) body.comment = comment;
-  // No lineitem_url: the server uses the launch's own AGS line item
   apiFetch(BACKEND_URL + '/api/ags/scores', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -967,6 +1152,7 @@ function fetchRoster() {
       if (limit) members = members.slice(0, parseInt(limit));
       rosterMembers = members;
       renderRosterTable();
+      refreshAgsUsers();
       renderExchanges('nrps-exchanges', data.exchanges || []);
     })
     .catch(function(e) {
@@ -1115,6 +1301,8 @@ function renderDlFields() {
     html += '<div style="font-size:11px;color:var(--muted);margin-top:4px">⚠ Do NOT use an external URL here (e.g. google.com). Blackboard maps this URI back to a registered placement — any other URL creates a broken link with "placement has been deleted".</div>';
     html += '</div>';
     html += '<div class="form-row"><label>Custom Params (key=value, one per line)</label><input type="text" id="dl-custom" placeholder="param1=value1"></div>';
+    html += '<div class="form-row check-row"><label for="dl-gradable"><input type="checkbox" id="dl-gradable" onchange="toggleDlGradable()"> Gradable (create a line item)</label><div class="hint">Ticked: Blackboard LMS creates a grade column, and launches from this link carry its line item.</div></div>';
+    html += '<div id="dl-grade-fields" hidden><div class="form-row"><label for="dl-li-label">Line item label</label><input type="text" id="dl-li-label" placeholder="Defaults to the title"></div><div class="form-row"><label for="dl-li-max">Score maximum</label><input type="number" id="dl-li-max" min="1" value="100"></div></div>';
     html += '<div class="form-row check-row"><label for="dl-newwin"><input type="checkbox" id="dl-newwin"> Open in a new window</label><div class="hint">Ticked sends <code>window: {targetName: "_blank"}</code>. Unticked sends <code>iframe</code>, to open inside the page.</div></div>';
   } else if (dlContentType === 'link') {
     html += '<div class="form-row"><label>Title</label><input type="text" id="dl-title" placeholder="External Resource"></div>';
@@ -1130,6 +1318,11 @@ function renderDlFields() {
     html += '<div class="form-row"><label>Height (optional)</label><input type="number" id="dl-height" placeholder="600"></div>';
   }
   el.innerHTML = html;
+}
+
+function toggleDlGradable() {
+  var box = document.getElementById('dl-gradable'), f = document.getElementById('dl-grade-fields');
+  if (f) f.hidden = !(box && box.checked);
 }
 
 function sendDeepLink() {
@@ -1165,6 +1358,14 @@ function sendDeepLink() {
   if (htmlEl && htmlEl.value) item.html = htmlEl.value;
   var wEl = document.getElementById('dl-width');
   if (wEl && wEl.value) item.iframe = { width: parseInt(wEl.value), height: parseInt(document.getElementById('dl-height').value || 600) };
+  var gradEl = document.getElementById('dl-gradable');
+  if (gradEl && gradEl.checked) {
+    var lm = parseFloat((document.getElementById('dl-li-max') || {}).value);
+    item.lineItem = {
+      scoreMaximum: lm > 0 ? lm : 100,
+      label: ((document.getElementById('dl-li-label') || {}).value || '').trim() || item.title || 'Untitled'
+    };
+  }
   // Presentation target: "window" opens the item in a new window, "iframe" inside the page (both in accept_presentation_document_targets)
   var nwEl = document.getElementById('dl-newwin');
   if (nwEl) {
