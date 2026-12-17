@@ -868,6 +868,8 @@ function renderDlFields() {
     html += '<div class="form-row"><label>Title</label><input type="text" id="dl-title" placeholder="External Resource"></div>';
     html += '<div class="form-row"><label>URL <span style="color:var(--accent);font-size:11px;font-weight:400">— any web URL, not an LTI launch</span></label><input type="text" id="dl-url" placeholder="https://example.com"></div>';
     html += '<div class="form-row"><label>Icon URL (optional)</label><input type="text" id="dl-icon" placeholder="https://..."></div>';
+    html += '<div class="form-row"><label>Icon width (optional)</label><input type="number" min="1" id="dl-icon-w" placeholder="50"></div>';
+    html += '<div class="form-row"><label>Icon height (optional)</label><input type="number" min="1" id="dl-icon-h" placeholder="50"></div>';
   } else if (dlContentType === 'html') {
     html += '<div class="form-row"><label>Title</label><input type="text" id="dl-title" placeholder="HTML Embed"></div>';
     html += '<div class="form-row"><label>HTML</label><input type="text" id="dl-html-val" placeholder="<p>Hello from Deep Linking!</p>"></div>';
@@ -898,7 +900,14 @@ function sendDeepLink() {
     if (Object.keys(cp).length) item.custom = cp;
   }
   var iconEl = document.getElementById('dl-icon');
-  if (iconEl && iconEl.value) item.icon = { url: iconEl.value };
+  if (iconEl && iconEl.value) {
+    item.icon = { url: iconEl.value };
+    // width and height go in only when filled in (the spec makes them optional; Blackboard's examples always send them)
+    var iw = parseInt((document.getElementById('dl-icon-w') || {}).value, 10);
+    var ih = parseInt((document.getElementById('dl-icon-h') || {}).value, 10);
+    if (iw > 0) item.icon.width = iw;
+    if (ih > 0) item.icon.height = ih;
+  }
   var htmlEl = document.getElementById('dl-html-val');
   if (htmlEl && htmlEl.value) item.html = htmlEl.value;
   var wEl = document.getElementById('dl-width');
