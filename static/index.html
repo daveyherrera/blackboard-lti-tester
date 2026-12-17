@@ -884,6 +884,9 @@ nav { flex: 1; padding: 10px 8px; }
       <span class="nav-badge" id="nav-exchange-count" style="display:none">0</span>
     </div>
     <div class="nav-label">Tools</div>
+    <div class="nav-item" data-page="endpointcheck" onclick="navigate('endpointcheck')">
+      <span class="nav-icon">✔</span> Endpoint Check
+    </div>
     <div class="nav-item" data-page="setup" onclick="navigate('setup')">
       <span class="nav-icon">📋</span> Setup Guide
     </div>
@@ -1149,6 +1152,61 @@ nav { flex: 1; padding: 10px 8px; }
         </ol>
         <p style="margin-top:10px"><strong>Troubleshooting:</strong> If the launch doesn't appear, check that <code>./start.sh</code> is still running and the URLs in the Developer Portal match your current ngrok hostname. ngrok URLs change on every restart — update them each time.</p>
       </div>
+    </div>
+  </div>
+
+  <!-- Endpoint Check -->
+  <div class="page" id="page-endpointcheck">
+    <div class="page-header">
+      <div>
+        <div class="page-title">Endpoint Check</div>
+        <div class="page-sub">Which Blackboard LMS REST endpoints does an application key reach?</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span class="icon">🔑</span> Application credentials</div>
+      <div class="form-group">
+        <label class="form-label">Blackboard LMS host</label>
+        <input class="form-input" id="ec-host" type="text" value="community-sandbox.blackboard.com" autocomplete="off">
+      </div>
+      <div class="form-group">
+        <label class="form-label">Application key</label>
+        <input class="form-input" id="ec-key" type="text" autocomplete="off">
+      </div>
+      <div class="form-group">
+        <label class="form-label">Application secret</label>
+        <input class="form-input" id="ec-secret" type="password" autocomplete="new-password">
+        <div class="form-hint">Held in memory for this run only. It is never saved or logged. GET calls are real. Every other call uses a made-up id and an empty body, and calls that could change data are skipped.</div>
+      </div>
+      <button class="btn btn-primary" id="ec-start" onclick="ecStart()">Start check</button>
+      <button class="btn btn-danger" id="ec-stop" onclick="ecStop()" style="display:none">Stop</button>
+      <span id="ec-progress" class="form-hint" style="margin-left:12px"></span>
+    </div>
+
+    <div class="status-grid" id="ec-counts"></div>
+
+    <div class="card">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+        <select class="form-input" id="ec-f-verdict" style="width:auto" onchange="ecRender()">
+          <option value="">All verdicts</option>
+          <option value="allowed">Allowed</option>
+          <option value="allowed_probe">Allowed (probe)</option>
+          <option value="denied">Denied</option>
+          <option value="unclear">Unclear</option>
+          <option value="not_checked">Not checked</option>
+        </select>
+        <select class="form-input" id="ec-f-tag" style="width:auto" onchange="ecRender()"><option value="">All tags</option></select>
+        <input class="form-input" id="ec-f-text" type="text" placeholder="Search path or summary" style="width:240px" oninput="ecRender()">
+        <button class="btn btn-ghost" onclick="ecExportCsv()">Export CSV</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="data-table">
+          <thead><tr><th>Verdict</th><th>Method</th><th>Path</th><th>Summary</th><th>Status</th><th>Note</th></tr></thead>
+          <tbody id="ec-body"><tr><td colspan="6" class="empty-state" style="padding:30px">No results yet.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="form-hint" style="margin-top:10px">Allowed (probe) means the call got a 400, 404, 409 or 422 with a made-up id. Blackboard LMS can answer 404 before it checks permissions, so read it as "likely allowed".</div>
     </div>
   </div>
 
@@ -2857,6 +2915,116 @@ function exportRosterCsv() {
   a.download = 'roster.csv';
   a.click();
 }
+
+
+// ── Endpoint check ─────────────────────────────────────────────────────────
+
+var ecRows = [], ecNext = 0, ecTimer = null;
+var EC_LABEL = { allowed: 'Allowed', allowed_probe: 'Allowed (probe)', denied: 'Denied', unclear: 'Unclear', not_checked: 'Not checked' };
+var EC_CLASS = { allowed: 'ok', allowed_probe: 'ok', denied: 'err', unclear: 'warn', not_checked: 'dim' };
+
+function ecStart() {
+  var body = { host: document.getElementById('ec-host').value, key: document.getElementById('ec-key').value, secret: document.getElementById('ec-secret').value };
+  apiFetch(getBackendUrl() + '/api/endpoint-check/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, d: d }; }); })
+    .then(function(x) {
+      if (!x.ok) { showToast(x.d.detail || 'Could not start', 'error'); return; }
+      document.getElementById('ec-secret').value = '';  // the server has it now; do not keep it in the page
+      ecRows = []; ecNext = 0; ecRender();
+      ecPoll();
+    })
+    .catch(function() { showToast('Cannot reach the backend', 'error'); });
+}
+
+function ecStop() {
+  apiFetch(getBackendUrl() + '/api/endpoint-check/stop', { method: 'POST' });
+}
+
+function ecPoll() {
+  clearTimeout(ecTimer);
+  apiFetch(getBackendUrl() + '/api/endpoint-check/status?since=' + ecNext)
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      ecRows = ecRows.concat(d.results || []);
+      ecNext = d.next || ecRows.length;
+      var active = d.state === 'starting' || d.state === 'running';
+      document.getElementById('ec-start').style.display = active ? 'none' : '';
+      document.getElementById('ec-stop').style.display = active ? '' : 'none';
+      var msg = '';
+      if (d.state === 'starting') msg = 'Reading the version and the REST spec…';
+      else if (d.state === 'running') msg = 'Checked ' + d.done + ' of ' + d.total + (d.version ? ' (Blackboard LMS ' + d.version + ')' : '');
+      else if (d.state === 'done') msg = 'Finished: ' + d.done + ' endpoints (Blackboard LMS ' + d.version + ', ' + d.spec_source + ')';
+      else if (d.state === 'stopped') msg = 'Stopped after ' + d.done + ' of ' + d.total;
+      else if (d.state === 'error') msg = 'Failed: ' + d.error;
+      document.getElementById('ec-progress').textContent = msg;
+      ecCounts(d.counts || {});
+      ecRender();
+      if (active) ecTimer = setTimeout(ecPoll, 1500);
+    })
+    .catch(function() { ecTimer = setTimeout(ecPoll, 3000); });
+}
+
+function ecCounts(c) {
+  var html = '';
+  Object.keys(EC_LABEL).forEach(function(k) {
+    html += '<div class="stat-card"><div class="stat-label">' + EC_LABEL[k] + '</div><div class="stat-value">' + (c[k] || 0) + '</div></div>';
+  });
+  document.getElementById('ec-counts').innerHTML = html;
+}
+
+function ecFiltered() {
+  var v = document.getElementById('ec-f-verdict').value;
+  var t = document.getElementById('ec-f-tag').value;
+  var q = document.getElementById('ec-f-text').value.toLowerCase();
+  return ecRows.filter(function(r) {
+    return (!v || r.verdict === v) && (!t || r.tags.indexOf(t) !== -1) &&
+      (!q || (r.path + ' ' + r.summary).toLowerCase().indexOf(q) !== -1);
+  });
+}
+
+function ecRender() {
+  var sel = document.getElementById('ec-f-tag');
+  var tags = {};
+  ecRows.forEach(function(r) { r.tags.forEach(function(t) { tags[t] = 1; }); });
+  var names = Object.keys(tags).sort();
+  if (sel.options.length - 1 !== names.length) {
+    var cur = sel.value;
+    sel.innerHTML = '<option value="">All tags</option>' + names.map(function(n) { return '<option>' + esc(n) + '</option>'; }).join('');
+    sel.value = cur;
+  }
+  var rows = ecFiltered();
+  var body = document.getElementById('ec-body');
+  if (!rows.length) { body.innerHTML = '<tr><td colspan="6" class="empty-state" style="padding:30px">No results to show.</td></tr>'; return; }
+  body.innerHTML = rows.map(function(r) {
+    return '<tr><td><span class="status-tag ' + EC_CLASS[r.verdict] + '">' + EC_LABEL[r.verdict] + '</span></td>' +
+      '<td>' + esc(r.method) + '</td><td style="font-family:monospace;word-break:break-all">' + esc(r.path) + '</td>' +
+      '<td>' + esc(r.summary) + '</td><td>' + esc(r.status === null ? '' : r.status) + '</td><td>' + esc(r.note) + '</td></tr>';
+  }).join('');
+}
+
+function ecExportCsv() {
+  var rows = ecFiltered();
+  if (!rows.length) { showToast('Nothing to export', 'error'); return; }
+  function cell(v) {
+    v = String(v === null || v === undefined ? '' : v);
+    if (/^[=+\-@]/.test(v)) v = "'" + v;   // stop spreadsheets running a cell as a formula
+    return '"' + v.replace(/"/g, '""') + '"';
+  }
+  var out = [['Verdict', 'Method', 'Path', 'Summary', 'Tags', 'Status', 'Note'].map(cell).join(',')];
+  rows.forEach(function(r) {
+    out.push([EC_LABEL[r.verdict], r.method, r.path, r.summary, r.tags.join('; '), r.status, r.note].map(cell).join(','));
+  });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([out.join('\n')], { type: 'text/csv' }));
+  a.download = 'endpoint-check.csv';
+  a.click();
+}
+
+var _ecPrevNavigate = navigate;
+navigate = function(page) {
+  _ecPrevNavigate(page);
+  if (page === 'endpointcheck') ecPoll();
+};
 
 // ── Update navigate to handle new pages ───────────────────────────────────
 

@@ -1535,6 +1535,381 @@ async def api_ags_scopes(request: Request, launch_id: str):
     }
 
 
+# ── Endpoint check ────────────────────────────────────────────────────────────
+# Calls every operation in the Blackboard LMS REST spec with a partner's REST app
+# credentials (2-legged OAuth) and records only whether the call was allowed.
+#
+# Safety rules (the target is a shared production LMS):
+#   * Key, secret and token live only in local variables of the run task. They are never
+#     stored in _ec_run, settings.json or any file, never logged, never returned by the API.
+#   * GET calls are real. Every other method uses fake ids and an empty body {}.
+#   * Writes that could act without a real target, and anything on the denylist, are skipped.
+
+EC_SPEC_DIR = Path("spec-cache")
+EC_SPEC_BASE = "https://devportal-docstore.s3.amazonaws.com"
+EC_FAKE_PK = "_999999999_1"
+EC_FAKE_OTHER = "fake-probe-id"
+EC_DELAY = 0.15          # seconds between calls
+EC_TIMEOUT = 30.0
+EC_MAX_RETRY_AFTER = 60  # never sleep longer than this for one 429
+EC_MAX_429_RETRIES = 5
+EC_METHODS = ("get", "post", "put", "patch", "delete")
+EC_PROBE_OK = {400, 404, 409, 422}
+_EC_HOST_RE = re.compile(r"^(?=.{4,253}$)([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$")
+
+# Denylist: operations that trigger jobs, syncs, sends, imports or tasks, or that are not
+# data endpoints, are never called, even with fake ids. Matched against the lower-cased
+# path (all methods). Reviewed against the 4001.9.0 spec (338 operations):
+#   copy      POST /v1/courses/{courseId}/copy, POST /v2/courses/{courseId}/copy (starts a copy job)
+#   uploads   POST /v1/uploads (stores a file on the server)
+#   batch     PUT  /v1/utilities/batch (runs many sub-requests in one call)
+#   oauth2    /v1/oauth2/* (authentication endpoints, not data)
+# plus keywords that match nothing in the current spec but guard future versions:
+#   sync, task, import, export, send, notification, merge, restore, archive, rebuild
+EC_DENY_WORDS = ("copy", "upload", "batch", "oauth2", "sync", "task", "import", "export",
+                 "send", "notification", "merge", "restore", "archive", "rebuild")
+# Exact-path denylist for sends that the keywords cannot express.
+#   POST /v1/courses/{courseId}/messages sends a message to course users.
+EC_DENY_WRITES = {("post", "/learn/api/public/v1/courses/{courseId}/messages")}
+
+_ec_run: dict = {"state": "idle"}   # public run state; contains no credentials
+_ec_task: Optional[asyncio.Task] = None
+
+
+def ec_resolve(spec: dict, node):
+    """Follow a local $ref (#/a/b/c) once or more; leave anything else alone."""
+    seen = 0
+    while isinstance(node, dict) and "$ref" in node and seen < 10:
+        ref = node["$ref"]
+        if not ref.startswith("#/"):
+            return {}
+        cur = spec
+        for part in ref[2:].split("/"):
+            cur = cur.get(part.replace("~1", "/").replace("~0", "~"), {}) if isinstance(cur, dict) else {}
+        node, seen = cur, seen + 1
+    return node
+
+
+def ec_required_fields(spec: dict, schema, depth: int = 0) -> list:
+    schema = ec_resolve(spec, schema)
+    if not isinstance(schema, dict) or depth > 5:
+        return []
+    req = list(schema.get("required") or []) if isinstance(schema.get("required"), list) else []
+    for sub in schema.get("allOf") or []:
+        req += ec_required_fields(spec, sub, depth + 1)
+    return sorted(set(req))
+
+
+def ec_parse_spec(spec: dict) -> list[dict]:
+    """Turn a Swagger 2.0 or OpenAPI 3 document into a flat list of operations."""
+    ops = []
+    for path, item in (spec.get("paths") or {}).items():
+        if not isinstance(item, dict):
+            continue
+        shared = item.get("parameters") or []
+        for method in EC_METHODS:
+            op = item.get(method)
+            if not isinstance(op, dict):
+                continue
+            params = [ec_resolve(spec, p) for p in list(shared) + list(op.get("parameters") or [])]
+            path_params = [p["name"] for p in params if p.get("in") == "path"]
+            for name in re.findall(r"{([^}]+)}", path):   # a path may use a param nobody declared
+                if name not in path_params:
+                    path_params.append(name)
+            query = [p for p in params if p.get("in") == "query"]
+            body_schema = None
+            for p in params:                               # Swagger 2.0
+                if p.get("in") == "body":
+                    body_schema = p.get("schema")
+            rb = ec_resolve(spec, op.get("requestBody"))   # OpenAPI 3
+            if isinstance(rb, dict) and rb.get("content"):
+                media = rb["content"].get("application/json") or next(iter(rb["content"].values()))
+                body_schema = (media or {}).get("schema")
+            ops.append({
+                "method": method.upper(),
+                "path": path,
+                "summary": (op.get("summary") or "").strip(),
+                "tags": [t for t in op.get("tags") or []],
+                "path_params": path_params,
+                "query_params": [q["name"] for q in query],
+                "required_query": [q["name"] for q in query if q.get("required")],
+                "has_body_schema": body_schema is not None,
+                "required_body": ec_required_fields(spec, body_schema) if body_schema is not None else [],
+            })
+    return ops
+
+
+def ec_skip_reason(op: dict) -> Optional[str]:
+    """Why an operation is not called, or None when it is safe to probe."""
+    path, method = op["path"].lower(), op["method"].lower()
+    for word in EC_DENY_WORDS:
+        # Reads are harmless (e.g. GET .../tasks/{taskId} only reports status); only oauth2 is skipped for every method.
+        if word in path and (method != "get" or word == "oauth2"):
+            return f"On the denylist ('{word}': could start a job, send, import or run a task)"
+    if (method, op["path"]) in EC_DENY_WRITES:
+        return "On the denylist (sends a message to users)"
+    if method != "get" and not op["path_params"] and not op["required_body"]:
+        return "No safe probe (a write with no path id and no required body fields could act on real data)"
+    return None
+
+
+def ec_is_pk_param(name: str) -> bool:
+    return name.endswith("Id") or name.endswith("ID")
+
+
+def ec_fake_id(name: str) -> str:
+    return EC_FAKE_PK if ec_is_pk_param(name) else EC_FAKE_OTHER
+
+
+def ec_build_path(op: dict, id_cache: dict) -> tuple[str, list]:
+    """Fill the path parameters. Returns (path, names that got a fake id).
+    Only GET may use a discovered real id; every other method always gets fake ids."""
+    path, fakes = op["path"], []
+    for name in op["path_params"]:
+        real = id_cache.get(name) if op["method"] == "GET" else None
+        if real:
+            value = str(real)
+        else:
+            value = ec_fake_id(name)
+            fakes.append(name)
+        path = path.replace("{" + name + "}", quote(value, safe=""))
+    return path, fakes
+
+
+def ec_classify(method: str, status: Optional[int], probe: bool) -> str:
+    if status is None:
+        return "unclear"
+    if 200 <= status < 300:
+        return "allowed"
+    if status in (401, 403):
+        return "denied"
+    if probe and status in EC_PROBE_OK:
+        return "allowed_probe"
+    return "unclear"
+
+
+def ec_scrub(text: str, secrets_: list) -> str:
+    for s in secrets_:
+        if s:
+            text = text.replace(s, "[hidden]")
+    return text
+
+
+def ec_error_message(resp: httpx.Response, secrets_: list) -> str:
+    try:
+        msg = resp.json().get("message") or ""
+    except Exception:
+        msg = ""
+    return ec_scrub(str(msg), secrets_)[:120]
+
+
+def ec_child_params(ops: list[dict]) -> dict:
+    """List path -> names of the id params of its one-level-deeper paths (to learn which id a list gives)."""
+    paths = {o["path"] for o in ops}
+    out: dict = {}
+    for p in paths:
+        m = re.match(r"^(.*)/\{([^}/]+)\}$", p)
+        if m and m.group(1) in paths:
+            out.setdefault(m.group(1), []).append(m.group(2))
+    return out
+
+
+async def ec_fetch_spec(version: dict) -> tuple[dict, str]:
+    """Download (or load from cache) the swagger file for this version. Returns (spec, source)."""
+    ver = f"{int(version['major'])}.{int(version['minor'])}.{int(version['patch'])}"
+    EC_SPEC_DIR.mkdir(exist_ok=True)
+    exact = EC_SPEC_DIR / f"learn-swagger-{ver}.json"
+    if exact.exists():
+        return json.loads(exact.read_text()), f"learn-swagger-{ver}.json (cached)"
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.get(f"{EC_SPEC_BASE}/learn-swagger-{ver}.json")
+        if r.status_code == 200:
+            exact.write_bytes(r.content)
+            return r.json(), f"learn-swagger-{ver}.json"
+        r = await c.get(f"{EC_SPEC_BASE}/learn-swagger.json")
+        if r.status_code != 200:
+            raise RuntimeError(f"Could not download the REST spec for {ver} (HTTP {r.status_code})")
+        (EC_SPEC_DIR / f"learn-swagger-{ver}-fallback.json").write_bytes(r.content)
+        return r.json(), "learn-swagger.json (no file for this exact version)"
+
+
+def ec_counts(results: list) -> dict:
+    c = {"allowed": 0, "allowed_probe": 0, "denied": 0, "unclear": 0, "not_checked": 0}
+    for r in results:
+        c[r["verdict"]] = c.get(r["verdict"], 0) + 1
+    return c
+
+
+async def ec_get_token(client: httpx.AsyncClient, host: str, key: str, secret: str) -> tuple[str, float]:
+    r = await client.post(
+        f"https://{host}/learn/api/public/v1/oauth2/token",
+        data={"grant_type": "client_credentials"}, auth=(key, secret),
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Blackboard LMS refused the application key and secret (HTTP {r.status_code})")
+    body = r.json()
+    return body["access_token"], time.time() + int(body.get("expires_in", 3600))
+
+
+async def ec_run(run: dict, host: str, key: str, secret: str, client: httpx.AsyncClient,
+                 spec: Optional[dict] = None, delay: float = EC_DELAY) -> None:
+    """Execute a run. `run` is the public state dict. Credentials stay in this frame only."""
+    hide = [secret, key]
+    token = ""
+    try:
+        run["state"] = "starting"
+        if spec is None:
+            r = await client.get(f"https://{host}/learn/api/public/v1/system/version")
+            if r.status_code != 200:
+                raise RuntimeError(f"Could not read the Blackboard LMS version (HTTP {r.status_code})")
+            version = r.json()["learn"]
+            run["version"] = f"{version['major']}.{version['minor']}.{version['patch']}"
+            spec, run["spec_source"] = await ec_fetch_spec(version)
+        ops = ec_parse_spec(spec)
+        token, expires = await ec_get_token(client, host, key, secret)
+        hide.append(token)
+
+        gets = sorted((o for o in ops if o["method"] == "GET"), key=lambda o: (o["path"].count("/"), o["path"]))
+        writes = [o for o in ops if o["method"] != "GET"]
+        queue = gets + writes
+        child = ec_child_params(ops)
+        id_cache: dict = {}
+        run.update(total=len(queue), done=0, results=[], state="running")
+
+        for op in queue:
+            if run.get("stop_requested"):
+                run["state"] = "stopped"
+                return
+            row = {"method": op["method"], "path": op["path"], "summary": op["summary"],
+                   "tags": op["tags"], "status": None, "verdict": "unclear", "note": ""}
+            reason = ec_skip_reason(op)
+            if reason:
+                row.update(verdict="not_checked", note=reason)
+            else:
+                if time.time() > expires - 60:
+                    token, expires = await ec_get_token(client, host, key, secret)
+                    hide.append(token)
+                path, fakes = ec_build_path(op, id_cache)
+                params = {}
+                if op["method"] == "GET":
+                    if "limit" in op["query_params"]:
+                        params["limit"] = "1"
+                    for q in op["required_query"]:
+                        params.setdefault(q, EC_FAKE_OTHER)
+                        fakes.append(q)
+                probe = bool(fakes) or op["method"] != "GET"
+                resp = None
+                for attempt in range(EC_MAX_429_RETRIES + 1):
+                    try:
+                        resp = await client.request(
+                            op["method"], f"https://{host}{path}", params=params or None,
+                            headers={"Authorization": f"Bearer {token}"},
+                            **({} if op["method"] == "GET" else {"json": {}}),
+                        )
+                    except httpx.TimeoutException:
+                        row["note"] = "Timed out"
+                        break
+                    except httpx.HTTPError as e:
+                        row["note"] = ec_scrub(f"Network error ({type(e).__name__})", hide)
+                        break
+                    if resp.status_code != 429 or attempt == EC_MAX_429_RETRIES:
+                        break
+                    try:
+                        wait = float(resp.headers.get("Retry-After", "5"))
+                    except ValueError:
+                        wait = 5.0
+                    await asyncio.sleep(min(max(wait, 0), EC_MAX_RETRY_AFTER))
+                if resp is not None:
+                    row["status"] = resp.status_code
+                    row["verdict"] = ec_classify(op["method"], resp.status_code, probe)
+                    notes = []
+                    if resp.status_code in (401, 403):
+                        notes.append(ec_error_message(resp, hide))
+                    elif resp.status_code == 429:
+                        notes.append("Rate limited after retries")
+                    elif row["verdict"] == "unclear":
+                        notes.append("Unexpected status")
+                    if probe and fakes:
+                        notes.append("probe (fake id for " + ", ".join(fakes) + ")" if op["method"] == "GET"
+                                     else "probe (fake ids, empty body)")
+                    elif probe:
+                        notes.append("probe (empty body)")
+                    row["note"] = "; ".join(n for n in notes if n)
+                    # Learn real ids from successful list calls, for the GETs that follow.
+                    if op["method"] == "GET" and 200 <= resp.status_code < 300 and op["path"] in child:
+                        try:
+                            first = (resp.json().get("results") or [None])[0]
+                            if isinstance(first, dict) and first.get("id"):
+                                for name in child[op["path"]]:
+                                    id_cache.setdefault(name, first["id"])
+                        except Exception:
+                            pass
+                await asyncio.sleep(delay)
+            row["note"] = ec_scrub(row["note"], hide)
+            run["results"].append(row)
+            run["done"] += 1
+        run["state"] = "done"
+    except asyncio.CancelledError:
+        run["state"] = "stopped"
+        raise
+    except Exception as e:
+        run["state"] = "error"
+        run["error"] = ec_scrub(str(e) or type(e).__name__, hide)[:300]
+    finally:
+        run["finished_at"] = time.time()
+        token = secret = key = ""   # drop the credentials as soon as the run ends
+
+
+def ec_public_state(since: int = 0) -> dict:
+    run = _ec_run
+    results = run.get("results", [])
+    return {
+        "state": run.get("state", "idle"), "host": run.get("host"), "version": run.get("version"),
+        "spec_source": run.get("spec_source"), "total": run.get("total", 0), "done": run.get("done", 0),
+        "error": run.get("error"), "counts": ec_counts(results), "offset": since,
+        "results": results[since:], "next": len(results),
+    }
+
+
+@app.get("/api/endpoint-check/status", dependencies=[Depends(require_dashboard)])
+async def api_ec_status(since: int = 0):
+    return ec_public_state(max(since, 0))
+
+
+@app.post("/api/endpoint-check/start", dependencies=[Depends(require_dashboard)])
+async def api_ec_start(request: Request):
+    global _ec_run, _ec_task
+    try:
+        data = await request.json()
+        host = str(data.get("host") or "community-sandbox.blackboard.com").strip().lower()
+        key, secret = str(data.get("key") or "").strip(), str(data.get("secret") or "").strip()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Send JSON with host, key and secret")
+    host = re.sub(r"^https?://", "", host).rstrip("/")
+    if not _EC_HOST_RE.match(host):
+        raise HTTPException(status_code=400, detail="Host must be a plain host name such as community-sandbox.blackboard.com")
+    if not key or not secret:
+        raise HTTPException(status_code=400, detail="Application key and secret are required")
+    if _ec_run.get("state") in ("starting", "running"):
+        raise HTTPException(status_code=409, detail="A check is already running")
+    await assert_safe_outbound_url(f"https://{host}")
+    _ec_run = {"state": "starting", "host": host, "results": [], "total": 0, "done": 0}
+
+    async def go(run):
+        async with httpx.AsyncClient(timeout=EC_TIMEOUT, follow_redirects=False) as client:
+            await ec_run(run, host, key, secret, client)
+
+    _ec_task = asyncio.create_task(go(_ec_run))
+    return {"started": True}
+
+
+@app.post("/api/endpoint-check/stop", dependencies=[Depends(require_dashboard)])
+async def api_ec_stop():
+    if _ec_run.get("state") in ("starting", "running"):
+        _ec_run["stop_requested"] = True
+    return {"stopping": bool(_ec_run.get("stop_requested"))}
+
+
 # ── Static files ──────────────────────────────────────────────────────────────
 
 app.mount("/static", StaticFiles(directory="static"), name="static")

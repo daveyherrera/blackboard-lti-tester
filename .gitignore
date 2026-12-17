@@ -10,3 +10,4 @@ __pycache__/
 # Claude Code: machine-specific (absolute paths, local worktrees)
 .claude/worktrees/
 .claude/launch.json
+spec-cache/
