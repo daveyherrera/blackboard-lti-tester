@@ -10,19 +10,27 @@
   --surface: #161b27;
   --surface2: #1e2536;
   --border: rgba(255,255,255,0.08);
+  --border-strong: rgba(255,255,255,0.16);
   --text: #e2e8f0;
-  --muted: #94a3b8;
-  --dim: #475569;
+  --bright: #f1f5f9;
+  --muted: #a3b1c6;       /* 7:1 on --surface; used for all secondary text */
+  --dim: #475569;         /* decorative only (borders, dots); never used for text */
   --accent: #0ea5e9;      /* sky blue — distinct from dashboard indigo */
   --accent2: #0284c7;
+  --accent-btn: #0369a1;  /* white text on this passes WCAG AA */
   --success: #22c55e;
   --error: #ef4444;
+  --error-text: #fca5a5;
   --warn: #f59e0b;
   --purple: #a855f7;
+  --purple-text: #d8b4fe;
   --cyan: #06b6d4;
+  --topbar-h: 49px;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-body { background: var(--bg); color: var(--text); font-family: 'Inter', system-ui, sans-serif; font-size: 14px; min-height: 100vh; }
+body { background: var(--bg); color: var(--text); font-family: 'Inter', system-ui, sans-serif; font-size: 15px; line-height: 1.55; min-height: 100vh; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ── Top bar ── */
 .topbar {
@@ -31,16 +39,18 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', system-u
   padding: 10px 20px;
   display: flex;
   align-items: center;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 8px 14px;
   position: sticky;
   top: 0;
   z-index: 100;
+  min-height: var(--topbar-h);
 }
-.topbar-brand { font-weight: 700; font-size: 15px; color: var(--text); letter-spacing: -0.01em; }
+.topbar-brand { font-weight: 700; font-size: 16px; color: var(--text); letter-spacing: -0.01em; }
 .topbar-badge {
-  background: var(--accent);
+  background: var(--accent-btn);
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -48,19 +58,13 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', system-u
   border-radius: 4px;
 }
 .topbar-spacer { flex: 1; }
-.topbar-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+.topbar-status { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
 .status-dot.ok { background: var(--success); box-shadow: 0 0 6px var(--success); }
 .topbar-link {
   color: var(--accent);
   text-decoration: none;
-  font-size: 12px;
+  font-size: 13px;
   padding: 4px 10px;
   border: 1px solid rgba(14,165,233,0.35);
   border-radius: 5px;
@@ -68,39 +72,64 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', system-u
 .topbar-link:hover { background: rgba(14,165,233,0.1); }
 
 /* ── Main layout ── */
-.main { padding: 20px; max-width: 960px; margin: 0 auto; }
+.main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
+@media (max-width: 600px) { .main { padding: 12px 10px 32px; } .topbar { padding: 8px 10px; } }
 
-/* ── Launch banner ── */
+/* ── Summary header + tabs (sticky under the top bar) ── */
+.sticky-head { position: sticky; top: var(--topbar-h); z-index: 90; background: var(--bg); padding-top: 4px; }
+@media (max-width: 700px), (max-height: 600px) { .sticky-head { position: static; } .topbar { position: static; } }
 .launch-banner {
   background: var(--surface);
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
   border-radius: 8px;
-  padding: 14px 18px;
-  margin-bottom: 20px;
+  padding: 10px 16px;
+  margin-bottom: 10px;
 }
-.launch-banner-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 8px; }
-.launch-meta { display: flex; flex-wrap: wrap; gap: 16px; }
-.launch-meta-item { display: flex; flex-direction: column; gap: 2px; }
-.launch-meta-label { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; }
-.launch-meta-val { font-size: 13px; font-weight: 600; color: var(--text); }
+.launch-meta { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: flex-start; }
+.launch-meta-item { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.launch-meta-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.launch-meta-val { font-size: 14px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 .badge {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1.5;
 }
-.badge-valid { background: rgba(34,197,94,0.15); color: var(--success); border: 1px solid rgba(34,197,94,0.3); }
-.badge-invalid { background: rgba(239,68,68,0.15); color: var(--error); border: 1px solid rgba(239,68,68,0.3); }
-.badge-dl { background: rgba(168,85,247,0.15); color: var(--purple); border: 1px solid rgba(168,85,247,0.3); }
-.badge-regular { background: rgba(14,165,233,0.15); color: var(--accent); border: 1px solid rgba(14,165,233,0.3); }
-.error-msg { background: rgba(239,68,68,0.08); border: 1px solid rgba(239,68,68,0.25); border-radius: 6px; padding: 8px 12px; color: var(--error); font-size: 12px; margin-top: 10px; }
+.badge-valid { background: rgba(34,197,94,0.15); color: #86efac; border: 1px solid rgba(34,197,94,0.35); }
+.badge-invalid { background: rgba(239,68,68,0.15); color: var(--error-text); border: 1px solid rgba(239,68,68,0.35); }
+.badge-dl { background: rgba(168,85,247,0.15); color: var(--purple-text); border: 1px solid rgba(168,85,247,0.35); }
+.badge-regular { background: rgba(14,165,233,0.15); color: #7dd3fc; border: 1px solid rgba(14,165,233,0.35); }
+.badge-rl { background: rgba(20,184,166,0.18); color: #5eead4; border: 1px solid rgba(20,184,166,0.35); }
+.error-msg { background: rgba(239,68,68,0.08); border: 1px solid rgba(239,68,68,0.3); border-radius: 6px; padding: 10px 14px; color: var(--error-text); font-size: 14px; margin-top: 10px; max-height: 30vh; overflow-y: auto; }
+.error-msg code { color: #fecaca; }
 
-/* ── Grid ── */
-.action-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
-@media (max-width: 680px) { .action-grid { grid-template-columns: 1fr; } }
+/* ── Tabs ── */
+.tablist { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--border-strong); scrollbar-width: thin; }
+.tab {
+  flex: none;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-bottom: 3px solid transparent;
+  border-radius: 6px 6px 0 0;
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+.tab[aria-selected="true"] { color: var(--bright); background: var(--surface); border-color: var(--border-strong); border-bottom-color: var(--accent); }
+.tab-count { margin-left: 6px; font-size: 12px; background: var(--surface2); border-radius: 10px; padding: 1px 7px; color: var(--muted); }
+.tab-panels { padding-top: 16px; }
+.tabpanel[hidden] { display: none; }
+.tabpanel:focus { outline: none; }
+.panel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; align-items: start; }
 
 /* ── Cards ── */
 .card {
@@ -108,148 +137,164 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', system-u
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow: hidden;
+  margin-bottom: 16px;
 }
-.card-header {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.card-icon { font-size: 16px; }
-.card-title { font-weight: 700; font-size: 13px; }
-.card-subtitle { font-size: 11px; color: var(--muted); }
-.card-body { padding: 16px; }
-.card-unavail { padding: 20px 16px; color: var(--dim); font-size: 12px; text-align: center; }
+.panel-grid > .card { margin-bottom: 0; }
+.card-header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
+.card-icon { font-size: 20px; }
+.card-title { font-weight: 700; font-size: 18px; line-height: 1.3; }
+.card-subtitle { font-size: 13px; color: var(--muted); }
+.card-body { padding: 20px; }
+.card-unavail { padding: 24px 20px; color: var(--muted); font-size: 15px; text-align: center; }
+.card-unavail strong { display: block; color: var(--text); font-size: 16px; margin-bottom: 4px; }
+.sub-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); margin: 18px 0 8px; font-weight: 700; }
+.sub-title:first-child { margin-top: 0; }
+.hint { font-size: 13px; color: var(--muted); }
+
+/* ── Key/value tables ── */
+.kv { width: 100%; border-collapse: collapse; font-size: 14px; }
+.kv th { text-align: left; font-weight: 500; color: var(--muted); padding: 8px 12px 8px 0; width: 32%; vertical-align: top; border-bottom: 1px solid var(--border); }
+.kv td { padding: 8px 0; color: var(--bright); overflow-wrap: anywhere; vertical-align: top; border-bottom: 1px solid var(--border); }
+.kv .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+@media (max-width: 480px) { .kv th { width: 40%; } }
 
 /* ── Forms ── */
-.form-row { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
-.form-row label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
-.form-row input, .form-row select {
+.form-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.form-row label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.form-row input, .form-row select, .filter-input {
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   color: var(--text);
-  padding: 7px 10px;
-  font-size: 13px;
+  padding: 9px 12px;
+  font-size: 15px;
   font-family: inherit;
   width: 100%;
 }
-.form-row input:focus, .form-row select:focus { outline: none; border-color: var(--accent); }
+.form-row input:focus, .form-row select:focus, .filter-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+.form-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 0 16px; }
+.form-wrap { max-width: 760px; }
 
 /* ── Buttons ── */
 .btn {
-  padding: 8px 16px;
+  padding: 9px 18px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   cursor: pointer;
-  border: none;
+  border: 1px solid transparent;
   font-family: inherit;
-  transition: opacity 0.15s;
 }
-.btn:hover { opacity: 0.85; }
-.btn:disabled { opacity: 0.4; cursor: default; }
-.btn-primary { background: var(--accent); color: #fff; }
-.btn-secondary { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
+@media (prefers-reduced-motion: no-preference) { .btn, .tab { transition: opacity 0.15s, background-color 0.15s, color 0.15s; } }
+.btn:hover { opacity: 0.88; }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn-primary { background: var(--accent-btn); color: #fff; }
+.btn-secondary { background: var(--surface2); color: var(--text); border-color: var(--border-strong); }
 .btn-full { width: 100%; }
-.btn-sm { padding: 5px 12px; font-size: 12px; }
+.btn-sm { padding: 6px 12px; font-size: 13px; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
 /* ── Results ── */
 .result-box {
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  padding: 12px;
-  font-family: monospace;
-  font-size: 11px;
-  max-height: 200px;
+  padding: 12px 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  max-height: 260px;
   overflow-y: auto;
-  margin-top: 12px;
+  margin-top: 14px;
   white-space: pre-wrap;
   word-break: break-all;
   color: var(--muted);
 }
-.result-ok { border-color: rgba(34,197,94,0.3); color: var(--success); }
-.result-err { border-color: rgba(239,68,68,0.3); color: var(--error); }
+.result-ok { border-color: rgba(34,197,94,0.4); color: #86efac; }
+.result-err { border-color: rgba(239,68,68,0.4); color: var(--error-text); }
 
 /* ── Roster ── */
-.roster-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; }
-.roster-table th { color: var(--dim); text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
-.roster-table td { padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.04); color: var(--text); }
-.roster-table tr:hover td { background: rgba(255,255,255,0.02); }
+.roster-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 14px; }
+.roster-toolbar .form-row { margin-bottom: 0; }
+.roster-toolbar .grow { flex: 1 1 220px; }
+.roster-toolbar .fixed { flex: 0 1 180px; }
+.roster-meta { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 14px 0 8px; }
+.roster-count { font-size: 14px; color: var(--muted); }
+.table-wrap { overflow: auto; max-height: 68vh; border: 1px solid var(--border-strong); border-radius: 8px; -webkit-overflow-scrolling: touch; }
+.roster-table { width: 100%; min-width: 720px; border-collapse: collapse; font-size: 15px; }
+.roster-table th {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--surface2);
+  color: var(--bright);
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 2px solid var(--border-strong);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.roster-table td { padding: 10px 14px; border-bottom: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; vertical-align: top; }
+.roster-table tbody tr:nth-child(even) td { background: rgba(255,255,255,0.035); }
+.roster-table tbody tr:hover td { background: rgba(14,165,233,0.1); }
+.roster-table .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+
+/* ── Line items ── */
+.li-list { list-style: none; display: grid; gap: 8px; }
+.li-list li { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px; overflow-wrap: anywhere; font-size: 14px; }
+.li-list .li-label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 2px; }
+.li-list .li-url { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--bright); }
 
 /* ── Deep link builder ── */
-.dl-type-select { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+.dl-type-select { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
 .dl-type-btn {
-  padding: 6px 14px;
+  padding: 8px 16px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
   cursor: pointer;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--surface2);
   color: var(--muted);
   font-family: inherit;
 }
-.dl-type-btn.active { border-color: var(--purple); background: rgba(168,85,247,0.12); color: var(--purple); }
+.dl-type-btn.active { border-color: var(--purple); background: rgba(168,85,247,0.15); color: var(--purple-text); }
+#dl-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 0 16px; }
+#dl-fields .form-row:first-child, #dl-fields .form-row:has(#dl-url) { grid-column: 1 / -1; }
 
-/* ── Exchanges inline ── */
-.exchange-inline { margin-top: 12px; }
-.exchange-inline-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin-bottom: 6px; }
-.exch-item {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  margin-bottom: 6px;
-  overflow: hidden;
-  font-size: 12px;
-}
-.exch-item-hdr {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  cursor: pointer;
-  user-select: none;
-}
-.exch-item-hdr:hover { background: rgba(255,255,255,0.03); }
-.method-pill {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 3px;
-  background: rgba(14,165,233,0.2);
-  color: var(--accent);
-}
-.method-pill.POST { background: rgba(168,85,247,0.2); color: var(--purple); }
-.method-pill.GET { background: rgba(34,197,94,0.15); color: var(--success); }
-.status-pill {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 3px;
-}
-.status-ok { background: rgba(34,197,94,0.15); color: var(--success); }
-.status-err { background: rgba(239,68,68,0.15); color: var(--error); }
-.status-info { background: rgba(14,165,233,0.15); color: var(--accent); }
-.exch-url { flex: 1; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.exch-dur { font-size: 10px; color: var(--dim); }
-.exch-body { display: none; padding: 10px; border-top: 1px solid var(--border); }
+/* ── Exchanges ── */
+.exchange-inline { margin-top: 18px; }
+.exchange-inline-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 8px; font-weight: 700; }
+.exch-item { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; overflow: hidden; font-size: 14px; }
+.exch-item-hdr { display: flex; align-items: center; gap: 8px; padding: 9px 12px; cursor: pointer; user-select: none; width: 100%; background: none; border: none; color: inherit; font: inherit; text-align: left; }
+.exch-item-hdr:hover { background: rgba(255,255,255,0.04); }
+.method-pill { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 3px; background: rgba(14,165,233,0.2); color: #7dd3fc; }
+.method-pill.POST { background: rgba(168,85,247,0.2); color: var(--purple-text); }
+.method-pill.GET { background: rgba(34,197,94,0.15); color: #86efac; }
+.status-pill { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 3px; }
+.status-ok { background: rgba(34,197,94,0.15); color: #86efac; }
+.status-err { background: rgba(239,68,68,0.15); color: var(--error-text); }
+.status-info { background: rgba(14,165,233,0.15); color: #7dd3fc; }
+.exch-url { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.exch-dur { font-size: 12px; color: var(--muted); }
+.exch-body { display: none; padding: 12px; border-top: 1px solid var(--border); }
 .exch-body.open { display: block; }
-.exch-pre { background: rgba(0,0,0,0.3); border-radius: 4px; padding: 8px; font-family: monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow-y: auto; margin-bottom: 8px; color: var(--muted); }
-.exch-section-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); margin-bottom: 4px; }
+.exch-pre { background: rgba(0,0,0,0.3); border-radius: 4px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow-y: auto; margin-bottom: 10px; color: var(--muted); }
+.exch-section-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 4px; }
+
+/* ── JWT ── */
+.raw-token-box { background: rgba(0,0,0,0.3); border-radius: 6px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--muted); word-break: break-all; max-height: 120px; overflow-y: auto; margin-bottom: 10px; }
 
 /* ── Empty state ── */
-.empty-state { text-align: center; padding: 40px 20px; color: var(--dim); font-size: 13px; }
+.empty-state { text-align: center; padding: 40px 20px; color: var(--muted); font-size: 15px; }
 
 /* ── Toast ── */
 .toast {
   position: fixed; bottom: 20px; right: 20px;
-  background: var(--surface2); border: 1px solid var(--border);
-  border-radius: 8px; padding: 10px 16px; font-size: 13px;
-  opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 999;
+  background: var(--surface2); border: 1px solid var(--border-strong);
+  border-radius: 8px; padding: 10px 16px; font-size: 14px;
+  opacity: 0; pointer-events: none; z-index: 999;
 }
+@media (prefers-reduced-motion: no-preference) { .toast { transition: opacity 0.2s; } }
 .toast.show { opacity: 1; }
 </style>
 </head>
@@ -259,18 +304,18 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', system-u
   <div class="topbar-brand">BB LTI Tester</div>
   <div class="topbar-badge">Tool View</div>
   <div class="topbar-spacer"></div>
-  <div class="topbar-status">
+  <div class="topbar-status" role="status">
     <div class="status-dot" id="status-dot"></div>
     <span id="status-text">Connecting…</span>
   </div>
-  <a href="https://daveyherrera.github.io/blackboard-lti-tester/" target="_blank" class="topbar-link">↗ Dashboard</a>
+  <a href="https://daveyherrera.github.io/blackboard-lti-tester/" target="_blank" rel="noopener" class="topbar-link">↗ Dashboard</a>
 </div>
 
 <div class="main" id="main">
   <div class="empty-state" id="loading-msg">Loading launch data…</div>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
 var launchId = null;
@@ -357,10 +402,10 @@ function checkBackend() {
 function showConnectionError() {
   var saved = localStorage.getItem('lti_tool_backend_url') || '';
   document.getElementById('main').innerHTML =
-    '<div style="max-width:480px;margin:40px auto;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:24px">'
+    '<div style="max-width:520px;margin:40px auto;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:24px">'
     + '<div style="font-size:15px;font-weight:700;margin-bottom:6px">⚠ Cannot reach backend</div>'
-    + '<div style="font-size:12px;color:var(--muted);margin-bottom:16px">Trying: <code style="color:var(--accent)">' + esc(BACKEND_URL) + '</code></div>'
-    + '<div style="font-size:12px;color:var(--dim);margin-bottom:16px">Make sure <code>./start.sh</code> is running on your machine. Only http://localhost:8080, http://127.0.0.1:8080 or this page\'s own origin are accepted here.</div>'
+    + '<div style="font-size:14px;color:var(--muted);margin-bottom:16px">Trying: <code style="color:var(--accent)">' + esc(BACKEND_URL) + '</code></div>'
+    + '<div style="font-size:14px;color:var(--muted);margin-bottom:16px">Make sure <code>./start.sh</code> is running on your machine. Only http://localhost:8080, http://127.0.0.1:8080 or this page\'s own origin are accepted here.</div>'
     + '<div style="display:flex;gap:8px">'
     + '<input id="manual-backend" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px;font-family:inherit" placeholder="http://localhost:8080" value="' + esc(saved) + '">'
     + '<button class="btn btn-primary" onclick="applyManualBackend()">Connect</button>'
@@ -391,7 +436,30 @@ function loadLaunch(id) {
     });
 }
 
+
 // ── Render ────────────────────────────────────────
+
+var rosterMembers = null;   // last roster fetched (kept across re-renders)
+var exchangeLog = {};       // service container id -> exchanges, feeds the "HTTP exchanges" tab
+var EX_LABELS = { 'ags-exchanges': 'Grades (AGS)', 'nrps-exchanges': 'Roster (NRPS)', 'dl-exchanges': 'Deep linking' };
+var tabIds = [];
+
+function cardHtml(icon, title, sub, bodyHtml) {
+  return '<section class="card"><div class="card-header"><div class="card-icon" aria-hidden="true">' + icon + '</div><div><h2 class="card-title">' + esc(title) + '</h2>'
+    + (sub ? '<div class="card-subtitle">' + esc(sub) + '</div>' : '') + '</div></div>' + bodyHtml + '</section>';
+}
+
+function unavailHtml(icon, title, why) {
+  return cardHtml(icon, title, '', '<div class="card-unavail"><strong>Not available in this launch</strong>' + why + '</div>');
+}
+
+function kvRows(rows, monoAll) {
+  var h = '<table class="kv"><tbody>';
+  rows.forEach(function(row) {
+    h += '<tr><th scope="row">' + esc(row[0]) + '</th><td' + (monoAll || row[2] ? ' class="mono"' : '') + '>' + esc(row[1]) + '</td></tr>';
+  });
+  return h + '</tbody></table>';
+}
 
 function renderTool() {
   var d = launchData;
@@ -400,101 +468,93 @@ function renderTool() {
   var msgType = payload['https://purl.imsglobal.org/spec/lti/claim/message_type'] || '';
   var isDl = msgType === 'LtiDeepLinkingRequest';
   var context = payload['https://purl.imsglobal.org/spec/lti/claim/context'] || {};
-  var nameInfo = payload['https://purl.imsglobal.org/spec/lti/claim/lis'] || {};
   var givenName = payload.given_name || '';
   var familyName = payload.family_name || '';
   var userEmail = payload.email || '';
   var roles = (payload['https://purl.imsglobal.org/spec/lti/claim/roles'] || []).map(function(r) {
     return r.replace('http://purl.imsglobal.org/vocab/lis/v2/', '').replace('http://purl.imsglobal.org/vocab/lti/', '');
   });
-  var hasAgs = !!payload['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint'];
+  var agsEp = payload['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint'];
+  var hasAgs = !!agsEp;
   var hasNrps = !!payload['https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice'];
   // The server only lets instructors/admins/TAs fetch rosters or send deep-link responses
   var isPriv = (payload['https://purl.imsglobal.org/spec/lti/claim/roles'] || []).some(function(r) {
     return r === 'Instructor' || r === 'Administrator'
       || /^http:\/\/purl\.imsglobal\.org\/vocab\/lis\/v2\/membership(?:#(?:Instructor|Administrator)|\/(?:Instructor|Administrator)#[A-Za-z]+)$/.test(String(r));
   });
-
   var isRl = msgType === 'LtiResourceLinkRequest';
   var rl = payload['https://purl.imsglobal.org/spec/lti/claim/resource_link'] || {};
   var custom = payload['https://purl.imsglobal.org/spec/lti/claim/custom'] || {};
   var targetLinkUri = payload['https://purl.imsglobal.org/spec/lti/claim/target_link_uri'] || '';
+  var l11 = d.lti1p1 || null;
 
-  var html = '';
-
-  // Banner
-  html += '<div class="launch-banner">';
-  html += '<div class="launch-banner-title">Current Launch</div>';
-  html += '<div class="launch-meta">';
-  html += metaItem('User', esc((givenName + ' ' + familyName).trim() || payload.sub || '—'));
-  html += metaItem('Email', esc(userEmail || '—'));
-  html += metaItem('Course', esc(context.title || context.label || '—') + (context.label && context.label !== context.title ? ' <span style="opacity:.6;font-size:11px">(' + esc(context.label) + ')</span>' : ''));
-  html += metaItem('Launch Type', isDl
+  // ── Summary header (always visible) ──
+  var head = '<div class="launch-banner" aria-label="Launch summary"><div class="launch-meta">';
+  head += metaItem('User', esc((givenName + ' ' + familyName).trim() || payload.sub || '—'));
+  head += metaItem('Email', esc(userEmail || '—'));
+  head += metaItem('Course', esc(context.title || context.label || '—') + (context.label && context.label !== context.title ? ' <span class="hint">(' + esc(context.label) + ')</span>' : ''));
+  head += metaItem('Launch Type', isDl
     ? '<span class="badge badge-dl">Deep Linking</span>'
-    : isRl
-      ? '<span class="badge badge-dl" style="background:rgba(20,184,166,0.18);color:#5eead4">Resource Link</span>'
-      : '<span class="badge badge-regular">Regular Launch</span>');
-  html += metaItem('Validation', d.valid
+    : isRl ? '<span class="badge badge-rl">Resource Link</span>' : '<span class="badge badge-regular">Regular Launch</span>');
+  head += metaItem('Validation', d.valid
     ? '<span class="badge badge-valid">✓ Valid</span>'
     : '<span class="badge badge-invalid">✗ Invalid</span>');
-  html += metaItem('Roles', roles.length ? roles.map(function(r){return '<span class="badge badge-regular" style="font-size:10px">'+esc(r)+'</span>';}).join(' ') : '—');
-  html += '</div>';
+  head += metaItem('Roles', roles.length ? roles.map(function(r){ return '<span class="badge badge-regular">' + esc(r) + '</span>'; }).join(' ') : '—');
+  head += '</div>';
   if (!d.valid && d.validation_error) {
     var hint = getLtiErrorHint(d.validation_error, payload);
-    html += '<div class="error-msg" style="padding:10px 14px">'
+    head += '<div class="error-msg">'
       + '<div style="font-weight:700;margin-bottom:4px">⚠ ' + esc(d.validation_error) + '</div>'
-      + (hint ? '<div style="margin-top:6px;font-size:11px;line-height:1.7;opacity:0.9"><strong>What this means:</strong> ' + hint.what + '<br><strong>How to fix:</strong> ' + hint.fix + '</div>' : '')
+      + (hint ? '<div style="margin-top:6px;font-size:13px;line-height:1.7"><strong>What this means:</strong> ' + hint.what + '<br><strong>How to fix:</strong> ' + hint.fix + '</div>' : '')
       + '</div>';
   }
-  html += '</div>';
+  head += '</div>';
 
-  // Resource Link card — shown only for LtiResourceLinkRequest launches
+  // ── Overview ──
+  var ov = '<div class="panel-grid">';
+  var claimsToShow = [
+    ['sub', 'User ID'], ['given_name', 'First Name'], ['family_name', 'Last Name'], ['email', 'Email'],
+    ['https://purl.imsglobal.org/spec/lti/claim/message_type', 'Message Type'],
+    ['https://purl.imsglobal.org/spec/lti/claim/version', 'LTI Version'],
+    ['https://purl.imsglobal.org/spec/lti/claim/deployment_id', 'Deployment ID'],
+    ['iss', 'Issuer'], ['aud', 'Audience'], ['nonce', 'Nonce'],
+  ];
+  var crow = [];
+  claimsToShow.forEach(function(pair) {
+    var v = payload[pair[0]];
+    if (v === undefined || v === null || v === '') return;
+    crow.push([pair[1], Array.isArray(v) ? v.join(', ') : String(v), true]);
+  });
+  ov += cardHtml('🪪', 'Launch details', 'Key claims from this launch', '<div class="card-body">' + (crow.length ? kvRows(crow) : '<div class="hint">No claims.</div>') + '</div>');
+
+  var dlSettings = payload['https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings'] || {};
+  var svc = [
+    ['Grades (AGS)', hasAgs ? 'Available' : 'Not in this launch'],
+    ['Roster (NRPS)', hasNrps ? (isPriv ? 'Available' : 'Claim present, but needs an Instructor, Administrator or Teaching Assistant role') : 'Not in this launch'],
+  ];
+  if (isDl) svc.push(['Deep linking accepts', Array.isArray(dlSettings.accept_types) ? dlSettings.accept_types.join(', ') : 'not stated']);
+  ov += cardHtml('🧩', 'Services', 'What this launch lets the tool do', '<div class="card-body">' + kvRows(svc) + '</div>');
+
   if (isRl) {
-    var customKeys = Object.keys(custom);
-    html += '<div class="card" style="margin-bottom:16px">';
-    html += '<div class="card-header"><div class="card-icon">🔗</div><div><div class="card-title">Resource Link</div><div class="card-subtitle">Configuration of the content item that triggered this launch</div></div></div>';
-    html += '<div class="card-body">';
-    html += '<table style="width:100%;border-collapse:collapse;font-size:12px">';
     var rlRows = [
-      ['Title',          rl.title       || '—'],
-      ['Description',    rl.description || '—'],
-      ['Resource Link ID', rl.id        || '—'],
-      ['Target Link URI', targetLinkUri || '—'],
+      ['Title', rl.title || '—'], ['Description', rl.description || '—'],
+      ['Resource Link ID', rl.id || '—', true], ['Target Link URI', targetLinkUri || '—', true],
     ];
-    rlRows.forEach(function(row) {
-      html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)">';
-      html += '<td style="padding:7px 0;color:var(--muted);width:38%;white-space:nowrap">' + esc(row[0]) + '</td>';
-      html += '<td style="padding:7px 0 7px 12px;color:var(--bright);word-break:break-all;font-family:' + (row[0]==='Resource Link ID'||row[0]==='Target Link URI'?'monospace':'inherit') + '">' + esc(row[1]) + '</td>';
-      html += '</tr>';
-    });
-    if (customKeys.length) {
-      html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)"><td colspan="2" style="padding:8px 0 4px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em">Custom Parameters</td></tr>';
-      customKeys.forEach(function(k) {
-        html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.25)">';
-        html += '<td style="padding:5px 0;color:var(--muted);font-family:monospace;font-size:11px">' + esc(k) + '</td>';
-        html += '<td style="padding:5px 0 5px 12px;color:var(--bright);font-family:monospace;font-size:11px;word-break:break-all">' + esc(String(custom[k])) + '</td>';
-        html += '</tr>';
-      });
-    } else {
-      html += '<tr><td colspan="2" style="padding:7px 0;color:var(--dim);font-size:11px">No custom parameters</td></tr>';
-    }
-    html += '</table>';
-    html += '</div></div>';
+    var rb = '<div class="card-body">' + kvRows(rlRows);
+    var customKeys = Object.keys(custom);
+    rb += '<div class="sub-title">Custom parameters</div>';
+    rb += customKeys.length ? kvRows(customKeys.map(function(k){ return [k, String(custom[k]), true]; }), true) : '<div class="hint">No custom parameters</div>';
+    ov += cardHtml('🔗', 'Resource Link', 'Configuration of the content item that triggered this launch', rb + '</div>');
   }
 
-  // Target Link URI + LTI 1.1 migration claim (shown whenever present)
-  var l11 = d.lti1p1 || null;
   if (targetLinkUri || l11) {
-    html += '<div class="card" style="margin-bottom:16px">';
-    html += '<div class="card-header"><div class="card-icon">🔀</div><div><div class="card-title">' + (l11 ? 'LTI 1.1 Migration' : 'Target Link URI') + '</div><div class="card-subtitle">' + (l11 ? 'The lti1p1 claim sent by Blackboard for a migrated link' : 'Where this link points') + '</div></div></div>';
-    html += '<div class="card-body">';
+    var mb = '<div class="card-body">';
     if (l11) {
       var sv = l11.sign_valid;
-      html += '<div class="' + (sv === true ? 'result-box result-ok' : 'result-box result-err') + '" style="margin-bottom:10px"><strong>oauth_consumer_key_sign: '
+      mb += '<div class="result-box ' + (sv === true ? 'result-ok' : 'result-err') + '" style="margin:0 0 12px"><strong>oauth_consumer_key_sign: '
         + (sv === true ? '✓ valid' : sv === false ? '✗ invalid' : 'not checked') + '</strong>'
         + (l11.sign_note ? '<br>' + esc(l11.sign_note) : '') + '</div>';
     }
-    html += '<table style="width:100%;border-collapse:collapse;font-size:12px">';
     var mrows = [['Target Link URI', targetLinkUri || '—']];
     if (l11) {
       mrows.push(['user_id (1.1)', l11.user_id || '—']);
@@ -504,143 +564,181 @@ function renderTool() {
       if (l11.resource_link_id) mrows.push(['resource_link_id (1.1)', l11.resource_link_id]);
       if (l11.context_id) mrows.push(['context_id (1.1)', l11.context_id]);
     }
-    mrows.forEach(function(row) {
-      html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)"><td style="padding:7px 0;color:var(--muted);width:38%;white-space:nowrap">' + esc(row[0]) + '</td>';
-      html += '<td style="padding:7px 0 7px 12px;color:var(--bright);word-break:break-all;font-family:monospace;font-size:11px">' + esc(String(row[1])) + '</td></tr>';
-    });
-    html += '</table></div></div>';
+    ov += cardHtml('🔀', l11 ? 'LTI 1.1 Migration' : 'Target Link URI', l11 ? 'The lti1p1 claim sent by Blackboard for a migrated link' : 'Where this link points', mb + kvRows(mrows, true) + '</div>');
   }
+  ov += '</div>';
 
-  // Action grid
-  html += '<div class="action-grid">';
-
-  // AGS card
-  html += '<div class="card">';
-  html += '<div class="card-header"><div class="card-icon">📊</div><div><div class="card-title">Submit Grade (AGS)</div><div class="card-subtitle">Assignment & Grades Service</div></div></div>';
-  if (hasAgs) {
-    var agsEp = payload['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint'] || {};
-    html += '<div class="card-body">';
-    html += '<div class="form-row"><label>Score (0–100)</label><input type="number" id="ags-score" min="0" max="100" value="85" step="1"></div>';
-    html += '<div class="form-row"><label>Comment (optional)</label><input type="text" id="ags-comment" placeholder="Great work!" /></div>';
-    html += '<div class="form-row"><label>Activity Progress</label><select id="ags-activity">';
-    ['Initialized','Started','InProgress','Submitted','Completed'].forEach(function(s){
-      html += '<option' + (s==='Completed'?' selected':'') + '>' + s + '</option>';
-    });
-    html += '</select></div>';
-    html += '<div class="form-row"><label>Grading Progress</label><select id="ags-grading">';
-    ['NotReady','Failed','Pending','PendingManual','FullyGraded'].forEach(function(s){
-      html += '<option' + (s==='FullyGraded'?' selected':'') + '>' + s + '</option>';
-    });
-    html += '</select></div>';
-    html += '<button class="btn btn-primary btn-full" onclick="submitGrade()">Submit Grade</button>';
-    html += '<div id="ags-result"></div>';
-    html += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="ags-exchanges"></div></div>';
-    html += '</div>';
+  // ── Roster (NRPS) ──
+  var ro;
+  if (!hasNrps) {
+    ro = unavailHtml('👥', 'Roster (NRPS)', 'This launch has no Names and Role Provisioning Service claim.<br>Ensure the placement has the correct scopes.');
+  } else if (!isPriv) {
+    ro = unavailHtml('👥', 'Roster (NRPS)', 'Fetching the roster needs an Instructor, Administrator or Teaching Assistant role.');
   } else {
-    html += '<div class="card-unavail">AGS not available in this launch.<br>Ensure the placement has the correct scopes.</div>';
+    var rb2 = '<div class="card-body">';
+    rb2 += '<div class="roster-toolbar">';
+    rb2 += '<div class="form-row grow"><label for="nrps-q">Search</label><input class="filter-input" type="search" id="nrps-q" placeholder="Name, email, user id…" oninput="renderRosterTable()"></div>';
+    rb2 += '<div class="form-row fixed"><label for="nrps-role">Role filter</label><select class="filter-input" id="nrps-role" onchange="renderRosterTable()"><option value="">All roles</option>';
+    ['Instructor','Learner','Administrator','ContentDeveloper','Mentor'].forEach(function(r){ rb2 += '<option value="' + r + '">' + r + '</option>'; });
+    rb2 += '</select></div>';
+    rb2 += '<div class="form-row fixed" style="flex-basis:140px"><label for="nrps-limit">Limit (optional)</label><input class="filter-input" type="number" id="nrps-limit" min="1" max="1000" placeholder="No limit"></div>';
+    rb2 += '<button class="btn btn-primary" onclick="fetchRoster()">Fetch Roster</button>';
+    rb2 += '</div>';
+    rb2 += '<div class="roster-meta"><div class="roster-count" id="nrps-count" aria-live="polite">No roster fetched yet.</div>';
+    rb2 += '<div class="btn-row"><button class="btn btn-secondary btn-sm" id="nrps-copy" onclick="copyRosterJson()" disabled>⧉ Copy JSON</button>';
+    rb2 += '<button class="btn btn-secondary btn-sm" id="nrps-csv" onclick="downloadRosterCsv()" disabled>⤓ Download CSV</button></div></div>';
+    rb2 += '<div id="nrps-result"></div>';
+    rb2 += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="nrps-exchanges"></div></div>';
+    rb2 += '</div>';
+    ro = cardHtml('👥', 'Fetch Roster (NRPS)', 'Names & Role Provisioning Service', rb2);
   }
-  html += '</div>';
 
-  // NRPS card
-  html += '<div class="card">';
-  html += '<div class="card-header"><div class="card-icon">👥</div><div><div class="card-title">Fetch Roster (NRPS)</div><div class="card-subtitle">Names & Role Provisioning Service</div></div></div>';
-  if (hasNrps && !isPriv) {
-    html += '<div class="card-unavail">Fetching the roster needs an Instructor, Administrator or Teaching Assistant role.</div>';
-  } else if (hasNrps) {
-    html += '<div class="card-body">';
-    html += '<div class="form-row"><label>Role filter (optional)</label><select id="nrps-role"><option value="">All roles</option>';
-    ['Instructor','Learner','Administrator','ContentDeveloper','Mentor'].forEach(function(r){
-      html += '<option value="' + r + '">' + r + '</option>';
-    });
-    html += '</select></div>';
-    html += '<div class="form-row"><label>Limit (optional)</label><input type="number" id="nrps-limit" min="1" max="1000" placeholder="No limit"></div>';
-    html += '<button class="btn btn-primary btn-full" onclick="fetchRoster()">Fetch Roster</button>';
-    html += '<div id="nrps-result"></div>';
-    html += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="nrps-exchanges"></div></div>';
-    html += '</div>';
+  // ── Grades (AGS) ──
+  var gr;
+  if (!hasAgs) {
+    gr = unavailHtml('📊', 'Grades (AGS)', 'This launch has no Assignment and Grade Services endpoint claim.<br>Ensure the placement has the correct scopes.');
   } else {
-    html += '<div class="card-unavail">NRPS not available in this launch.<br>Ensure the placement has the correct scopes.</div>';
+    var li = '<div class="card-body"><ul class="li-list">';
+    if (agsEp.lineitem) li += '<li><span class="li-label">Line item (this launch)</span><span class="li-url">' + esc(agsEp.lineitem) + '</span></li>';
+    if (agsEp.lineitems) li += '<li><span class="li-label">Line items (container)</span><span class="li-url">' + esc(agsEp.lineitems) + '</span></li>';
+    (Array.isArray(agsEp.scope) ? agsEp.scope : []).forEach(function(s) {
+      li += '<li><span class="li-label">Scope</span><span class="li-url">' + esc(s) + '</span></li>';
+    });
+    if (!agsEp.lineitem && !agsEp.lineitems) li += '<li>The endpoint claim carries no line item URLs.</li>';
+    li += '</ul></div>';
+    var sf = '<div class="card-body"><div class="form-cols">';
+    sf += '<div class="form-row"><label for="ags-score">Score (0–100)</label><input type="number" id="ags-score" min="0" max="100" value="85" step="1"></div>';
+    sf += '<div class="form-row"><label for="ags-comment">Comment (optional)</label><input type="text" id="ags-comment" placeholder="Great work!" /></div>';
+    sf += '<div class="form-row"><label for="ags-activity">Activity Progress</label><select id="ags-activity">';
+    ['Initialized','Started','InProgress','Submitted','Completed'].forEach(function(s){ sf += '<option' + (s==='Completed'?' selected':'') + '>' + s + '</option>'; });
+    sf += '</select></div>';
+    sf += '<div class="form-row"><label for="ags-grading">Grading Progress</label><select id="ags-grading">';
+    ['NotReady','Failed','Pending','PendingManual','FullyGraded'].forEach(function(s){ sf += '<option' + (s==='FullyGraded'?' selected':'') + '>' + s + '</option>'; });
+    sf += '</select></div></div>';
+    sf += '<button class="btn btn-primary" onclick="submitGrade()">Submit Grade</button>';
+    sf += '<div id="ags-result"></div>';
+    sf += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="ags-exchanges"></div></div></div>';
+    gr = '<div class="panel-grid">' + cardHtml('📋', 'Line items', 'Endpoint from the launch claim', li) + cardHtml('📊', 'Submit Grade (AGS)', 'Assignment & Grades Service', sf) + '</div>';
   }
-  html += '</div>';
 
-  // Deep Link card (full width if DL launch)
+  // ── Deep linking ──
+  var dlp = '', dlShown = false;
   if (isDl && !isPriv) {
-    html += '</div>'; // close grid
-    html += '<div class="card" style="margin-bottom:20px"><div class="card-header"><div class="card-icon">🔗</div><div><div class="card-title">Send Deep Link Response</div></div></div><div class="card-unavail">Sending a deep link response needs an Instructor, Administrator or Teaching Assistant role.</div></div>';
-    isDl = false;
+    dlp = unavailHtml('🔗', 'Send Deep Link Response', 'Sending a deep link response needs an Instructor, Administrator or Teaching Assistant role.');
   } else if (isDl) {
-    html += '</div>'; // close grid
-    html += '<div class="card" style="margin-bottom:20px">';
-    html += '<div class="card-header"><div class="card-icon">🔗</div><div><div class="card-title">Send Deep Link Response</div><div class="card-subtitle">Build content items and return them to Blackboard</div></div></div>';
-    html += '<div class="card-body">';
+    dlShown = true;
+    var db = '<div class="card-body">';
     // Offer only the content item types this launch accepts (deep_linking_settings.accept_types).
     // Blackboard LMS 4001.9.0 sends ["ltiResourceLink", "link"]; an item of any other type is dropped silently.
-    var dlSettings = payload['https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings'] || {};
     var accepted = Array.isArray(dlSettings.accept_types) ? dlSettings.accept_types : null;
     var dlTypes = ['ltiResourceLink','link','html'].filter(function(t){ return !accepted || accepted.indexOf(t) !== -1; });
     if (!dlTypes.length) dlTypes = ['ltiResourceLink'];
     if (dlTypes.indexOf(dlContentType) === -1) dlContentType = dlTypes[0];
-    html += '<div class="dl-type-select">';
+    db += '<div class="dl-type-select" role="group" aria-label="Content item type">';
     dlTypes.forEach(function(t){
       var label = {ltiResourceLink:'LTI Resource Link',link:'External URL',html:'HTML Embed'}[t];
-      html += '<button class="dl-type-btn' + (t===dlContentType?' active':'') + '" data-dltype="' + t + '" onclick="setDlType(\'' + t + '\')">' + label + '</button>';
+      db += '<button class="dl-type-btn' + (t===dlContentType?' active':'') + '" data-dltype="' + t + '" onclick="setDlType(\'' + t + '\')">' + label + '</button>';
     });
-    html += '</div>';
-    if (accepted) html += '<div style="font-size:12px;color:var(--muted, #94a3b8);margin:-4px 0 12px">Blackboard accepts: ' + accepted.map(esc).join(', ') + '</div>';
-    html += '<div id="dl-fields"></div>';
-    html += '<button class="btn btn-primary" onclick="sendDeepLink()" style="margin-top:4px">Send Deep Link Response</button>';
-    html += '<div id="dl-result"></div>';
-    html += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="dl-exchanges"></div></div>';
-    html += '</div>';
-    html += '</div>';
-    renderDlFields();
-  } else {
-    html += '</div>'; // close grid
+    db += '</div>';
+    if (accepted) db += '<div class="hint" style="margin:-4px 0 14px">Blackboard accepts: ' + accepted.map(esc).join(', ') + '</div>';
+    db += '<div id="dl-fields"></div>';
+    db += '<button class="btn btn-primary" onclick="sendDeepLink()" style="margin-top:4px">Send Deep Link Response</button>';
+    db += '<div id="dl-result"></div>';
+    db += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="dl-exchanges"></div></div>';
+    db += '</div>';
+    dlp = cardHtml('🔗', 'Send Deep Link Response', 'Build content items and return them to Blackboard', db);
   }
 
-  // JWT payload card
-  html += '<div class="card" style="margin-bottom:20px">';
-  html += '<div class="card-header"><div class="card-icon">🔑</div><div><div class="card-title">JWT Payload</div><div class="card-subtitle">Decoded claims from this launch</div></div></div>';
-  html += '<div class="card-body">';
+  // ── JWT payload ──
+  var jb = '<div class="card-body">';
   if (d.raw_token) {
-    var tokenId = 'tool-tok';
-    html += '<div class="raw-token-box" id="' + tokenId + '" style="background:rgba(0,0,0,0.3);border-radius:6px;padding:12px;font-family:monospace;font-size:11px;color:#94a3b8;word-break:break-all;max-height:60px;overflow-y:auto;margin-bottom:8px">' + esc(d.raw_token) + '</div>';
-    html += '<div style="display:flex;gap:8px;margin-bottom:12px">';
-    html += '<button class="btn btn-secondary btn-sm" onclick="copyTok()">⧉ Copy Token</button>';
-    html += '<button class="btn btn-secondary btn-sm" onclick="toggleDecode()">⊞ Decode JWT</button>';
-    html += '</div>';
-    html += '<div id="tool-tok-decoded" style="display:none;margin-bottom:12px"></div>';
+    jb += '<div class="sub-title">Raw token</div>';
+    jb += '<div class="raw-token-box" id="tool-tok" tabindex="0">' + esc(d.raw_token) + '</div>';
+    jb += '<div class="btn-row" style="margin-bottom:16px">';
+    jb += '<button class="btn btn-secondary btn-sm" onclick="copyTok()">⧉ Copy Token</button>';
+    jb += '<button class="btn btn-secondary btn-sm" onclick="toggleDecode()">⊞ Show / hide decoded</button>';
+    jb += '<button class="btn btn-secondary btn-sm" onclick="copyPayloadJson()">⧉ Copy payload JSON</button>';
+    jb += '</div>';
+    jb += '<div class="sub-title">Decoded claims</div>';
+    jb += '<div id="tool-tok-decoded"></div>';
+  } else {
+    jb += '<div class="hint" style="margin-bottom:12px">No raw token is stored for this launch.</div>';
+    jb += '<div class="btn-row" style="margin-bottom:12px"><button class="btn btn-secondary btn-sm" onclick="copyPayloadJson()">⧉ Copy payload JSON</button></div>';
+    jb += '<pre class="raw-token-box" style="max-height:none;white-space:pre-wrap">' + esc(JSON.stringify(payload, null, 2)) + '</pre>';
   }
-  // Key claims table
-  html += '<table style="width:100%;border-collapse:collapse;font-size:12px">';
-  html += '<thead><tr>';
-  html += '<th style="text-align:left;padding:5px 8px;color:var(--dim);font-size:10px;text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border)">Claim</th>';
-  html += '<th style="text-align:left;padding:5px 8px;color:var(--dim);font-size:10px;text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border)">Value</th>';
-  html += '</tr></thead><tbody>';
-  var claimsToShow = [
-    ['sub', 'User ID'],
-    ['given_name', 'First Name'],
-    ['family_name', 'Last Name'],
-    ['email', 'Email'],
-    ['https://purl.imsglobal.org/spec/lti/claim/message_type', 'Message Type'],
-    ['https://purl.imsglobal.org/spec/lti/claim/version', 'LTI Version'],
-    ['https://purl.imsglobal.org/spec/lti/claim/deployment_id', 'Deployment ID'],
-    ['iss', 'Issuer'],
-    ['aud', 'Audience'],
-    ['nonce', 'Nonce'],
-  ];
-  claimsToShow.forEach(function(pair) {
-    var v = payload[pair[0]];
-    if (v === undefined || v === null || v === '') return;
-    var vs = Array.isArray(v) ? v.join(', ') : String(v);
-    html += '<tr><td style="padding:5px 8px;border-bottom:1px solid rgba(255,255,255,0.04);color:var(--muted)">' + esc(pair[1]) + '</td>';
-    html += '<td style="padding:5px 8px;border-bottom:1px solid rgba(255,255,255,0.04);font-family:monospace;font-size:11px;word-break:break-all">' + esc(vs) + '</td></tr>';
+  jb += '</div>';
+  var jw = cardHtml('🔑', 'JWT Payload', 'Decoded claims from this launch', jb);
+
+  // ── HTTP exchanges (all services) ──
+  var hx = cardHtml('📡', 'HTTP exchanges', 'Every request and response recorded in this view (also shown inline under each service)',
+    '<div class="card-body"><div id="all-exchanges"></div></div>');
+
+  var tabs = [{ id: 'overview', label: 'Overview', html: ov }];
+  tabs.push({ id: 'roster', label: 'Roster (NRPS)', html: ro });
+  tabs.push({ id: 'grades', label: 'Grades (AGS)', html: gr });
+  if (isDl) tabs.push({ id: 'dl', label: 'Deep linking', html: dlp });
+  tabs.push({ id: 'jwt', label: 'JWT payload', html: jw });
+  tabs.push({ id: 'http', label: 'HTTP exchanges', html: hx, count: true });
+  tabIds = tabs.map(function(t) { return t.id; });
+
+  var html = '<div class="sticky-head">' + head + '<div class="tablist" role="tablist" aria-label="Tool sections" id="tablist">';
+  tabs.forEach(function(t) {
+    html += '<button type="button" class="tab" role="tab" id="tab-' + t.id + '" aria-controls="panel-' + t.id + '" aria-selected="false" tabindex="-1" data-tab="' + t.id + '">'
+      + esc(t.label) + (t.count ? '<span class="tab-count" id="tab-count-http">0</span>' : '') + '</button>';
   });
-  html += '</tbody></table>';
-  html += '</div></div>';
+  html += '</div></div><div class="tab-panels">';
+  tabs.forEach(function(t) {
+    html += '<div class="tabpanel" role="tabpanel" id="panel-' + t.id + '" aria-labelledby="tab-' + t.id + '" tabindex="0" hidden>' + t.html + '</div>';
+  });
+  html += '</div>';
 
   document.getElementById('main').innerHTML = html;
-  if (isDl) renderDlFields();
+  if (dlShown) renderDlFields();
+  var decoded = document.getElementById('tool-tok-decoded');
+  if (decoded) decoded.innerHTML = renderJwtDecoded(d.raw_token);
+  if (rosterMembers) renderRosterTable();
+  renderAllExchanges();
+  initTabs(isDl ? 'dl' : 'overview');
+}
+
+// ── Tabs ──────────────────────────────────────────
+
+function tabStoreKey() { return 'lti_tool_tab_' + launchId; }
+
+function showTab(id, focus) {
+  if (tabIds.indexOf(id) === -1) return;
+  tabIds.forEach(function(t) {
+    var btn = document.getElementById('tab-' + t);
+    var on = t === id;
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    btn.tabIndex = on ? 0 : -1;
+    document.getElementById('panel-' + t).hidden = !on;
+  });
+  try { sessionStorage.setItem(tabStoreKey(), id); } catch (e) {}
+  if (focus) document.getElementById('tab-' + id).focus();
+}
+
+function initTabs(defaultId) {
+  var saved = null;
+  try { saved = sessionStorage.getItem(tabStoreKey()); } catch (e) {}
+  showTab(saved && tabIds.indexOf(saved) !== -1 ? saved : defaultId, false);
+  var list = document.getElementById('tablist');
+  list.addEventListener('click', function(ev) {
+    var b = ev.target.closest('[role="tab"]');
+    if (b) showTab(b.dataset.tab, false);
+  });
+  list.addEventListener('keydown', function(ev) {
+    var b = ev.target.closest('[role="tab"]');
+    if (!b) return;
+    var i = tabIds.indexOf(b.dataset.tab), n = tabIds.length, to = -1;
+    if (ev.key === 'ArrowRight') to = (i + 1) % n;
+    else if (ev.key === 'ArrowLeft') to = (i - 1 + n) % n;
+    else if (ev.key === 'Home') to = 0;
+    else if (ev.key === 'End') to = n - 1;
+    if (to < 0) return;
+    ev.preventDefault();
+    showTab(tabIds[to], true);
+  });
 }
 
 function renderTool11() {
@@ -649,7 +747,7 @@ function renderTool11() {
   var params = d.params || {};
   var html = '';
   html += '<div class="launch-banner">';
-  html += '<div class="launch-banner-title">Current Launch</div>';
+  html += '';
   html += '<div class="launch-meta">';
   html += metaItem('Protocol', '<span class="badge badge-dl" style="background:rgba(245,158,11,0.18);color:#fbbf24">LTI 1.1 launch</span>');
   html += metaItem('User', esc(h.lis_person_name_full || ((h.lis_person_name_given || '') + ' ' + (h.lis_person_name_family || '')).trim() || h.user_id || '—'));
@@ -662,7 +760,7 @@ function renderTool11() {
       + (d.signed_url ? '<br>Signed URL: <code>' + esc(d.signed_url) + '</code>' : '') + '</div>';
   } else {
     html += '<div class="error-msg" style="padding:10px 14px"><div style="font-weight:700;margin-bottom:4px">⚠ Signature verification failed: ' + esc(d.validation_error || 'unknown') + '</div>'
-      + ((d.tried_urls || []).length ? '<div style="margin-top:6px;font-size:11px;opacity:0.9">URLs tried: ' + d.tried_urls.map(function(u){return '<code>' + esc(u) + '</code>';}).join(', ') + '</div>' : '')
+      + ((d.tried_urls || []).length ? '<div style="margin-top:6px;font-size:13px;opacity:0.9">URLs tried: ' + d.tried_urls.map(function(u){return '<code>' + esc(u) + '</code>';}).join(', ') + '</div>' : '')
       + '</div>';
   }
   if (d.note) html += '<div class="error-msg" style="padding:10px 14px;margin-top:8px">' + esc(d.note) + '</div>';
@@ -671,11 +769,11 @@ function renderTool11() {
   function table(title, sub, obj) {
     var keys = Object.keys(obj);
     var t = '<div class="card" style="margin-bottom:16px"><div class="card-header"><div class="card-icon">🔑</div><div><div class="card-title">' + esc(title) + '</div><div class="card-subtitle">' + esc(sub) + '</div></div></div><div class="card-body">';
-    if (!keys.length) return t + '<div style="color:var(--dim);font-size:12px">None</div></div></div>';
-    t += '<table style="width:100%;border-collapse:collapse;font-size:12px">';
+    if (!keys.length) return t + '<div style="color:var(--muted);font-size:14px">None</div></div></div>';
+    t += '<table style="width:100%;border-collapse:collapse;font-size:14px">';
     keys.forEach(function(k) {
-      t += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)"><td style="padding:6px 0;color:var(--muted);font-family:monospace;font-size:11px;width:38%">' + esc(k) + '</td>';
-      t += '<td style="padding:6px 0 6px 12px;color:var(--bright);font-family:monospace;font-size:11px;word-break:break-all">' + esc(String(obj[k])) + '</td></tr>';
+      t += '<tr style="border-bottom:1px solid rgba(51,65,85,0.4)"><td style="padding:6px 0;color:var(--muted);font-family:monospace;font-size:13px;width:38%">' + esc(k) + '</td>';
+      t += '<td style="padding:6px 0 6px 12px;color:var(--bright);font-family:monospace;font-size:13px;word-break:break-all">' + esc(String(obj[k])) + '</td></tr>';
     });
     return t + '</table></div></div>';
   }
@@ -749,6 +847,7 @@ function metaItem(label, valHtml) {
   return '<div class="launch-meta-item"><div class="launch-meta-label">' + esc(label) + '</div><div class="launch-meta-val">' + valHtml + '</div></div>';
 }
 
+
 // ── AGS ───────────────────────────────────────────
 
 function submitGrade() {
@@ -791,11 +890,55 @@ function submitGrade() {
     });
 }
 
+
 // ── NRPS ──────────────────────────────────────────
+
+function rosterShortRoles(m) {
+  return (m.roles || []).map(function(r) { return String(r).replace(/.*[#\/]/, ''); });
+}
+
+function rosterName(m) {
+  return m.name || [m.given_name, m.family_name].filter(Boolean).join(' ') || m.user_id || '—';
+}
+
+// Members that pass the search box and the role filter
+function filteredRoster() {
+  var q = ((document.getElementById('nrps-q') || {}).value || '').trim().toLowerCase();
+  var role = (document.getElementById('nrps-role') || {}).value || '';
+  return (rosterMembers || []).filter(function(m) {
+    var rs = rosterShortRoles(m);
+    if (role && rs.indexOf(role) === -1) return false;
+    if (!q) return true;
+    return [rosterName(m), m.email, m.user_id, rs.join(' '), m.status].join(' ').toLowerCase().indexOf(q) !== -1;
+  });
+}
+
+function renderRosterTable() {
+  var resEl = document.getElementById('nrps-result');
+  if (!resEl || !rosterMembers) return;
+  // Offer roles found in the roster as well as the standard ones
+  var sel = document.getElementById('nrps-role');
+  var have = Array.prototype.map.call(sel.options, function(o) { return o.value; });
+  rosterMembers.forEach(function(m) {
+    rosterShortRoles(m).forEach(function(r) {
+      if (r && have.indexOf(r) === -1) { have.push(r); var o = document.createElement('option'); o.value = r; o.textContent = r; sel.appendChild(o); }
+    });
+  });
+  var rows = filteredRoster();
+  document.getElementById('nrps-count').textContent = 'Showing ' + rows.length + ' of ' + rosterMembers.length + ' member(s)';
+  document.getElementById('nrps-copy').disabled = !rows.length;
+  document.getElementById('nrps-csv').disabled = !rows.length;
+  if (!rosterMembers.length) { resEl.innerHTML = '<div class="result-box">No members returned.</div>'; return; }
+  if (!rows.length) { resEl.innerHTML = '<div class="result-box">No members match the filters.</div>'; return; }
+  var tbl = '<div class="table-wrap" tabindex="0" role="region" aria-label="Roster members"><table class="roster-table"><thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">User ID</th><th scope="col">Role(s)</th><th scope="col">Status</th></tr></thead><tbody>';
+  rows.forEach(function(m) {
+    tbl += '<tr><td>' + esc(rosterName(m)) + '</td><td>' + esc(m.email || '—') + '</td><td class="mono">' + esc(m.user_id || '—') + '</td><td>' + esc(rosterShortRoles(m).join(', ') || '—') + '</td><td>' + esc(m.status || '—') + '</td></tr>';
+  });
+  resEl.innerHTML = tbl + '</tbody></table></div>';
+}
 
 function fetchRoster() {
   if (!launchData) return;
-  var role = document.getElementById('nrps-role').value;
   var limit = document.getElementById('nrps-limit').value;
   var resEl = document.getElementById('nrps-result');
   resEl.innerHTML = '<div class="result-box">Fetching roster…</div>';
@@ -814,30 +957,132 @@ function fetchRoster() {
         return;
       }
       var members = Array.isArray(data.members) ? data.members : [];
-      // Role filter and limit are applied here; the server returns the whole roster
-      if (role) members = members.filter(function(m) {
-        return (m.roles || []).some(function(r) { return String(r).replace(/.*[#\/]/, '') === role; });
-      });
+      // The limit is applied here (the server returns the whole roster); the role filter and search work live on the table
       if (limit) members = members.slice(0, parseInt(limit));
-      if (members.length === 0) {
-        resEl.innerHTML = '<div class="result-box">No members returned.</div>';
-      } else {
-        var tbl = '<div style="margin-top:12px;overflow-x:auto"><table class="roster-table"><thead><tr><th>Name</th><th>Email</th><th>Role(s)</th><th>Status</th></tr></thead><tbody>';
-        members.forEach(function(m) {
-          var name = [m.name, m.given_name, m.family_name].filter(Boolean).join(' / ') || m.user_id || '—';
-          var email = m.email || '—';
-          var roles = (m.roles || []).map(function(r){ return r.replace(/.*\//,''); }).join(', ');
-          var status = m.status || '—';
-          tbl += '<tr><td>' + esc(name) + '</td><td>' + esc(email) + '</td><td>' + esc(roles) + '</td><td>' + esc(status) + '</td></tr>';
-        });
-        tbl += '</tbody></table><div style="font-size:11px;color:var(--dim);margin-top:6px">' + members.length + ' member(s) returned</div></div>';
-        resEl.innerHTML = tbl;
-      }
+      rosterMembers = members;
+      renderRosterTable();
       renderExchanges('nrps-exchanges', data.exchanges || []);
     })
     .catch(function(e) {
       resEl.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>';
     });
+}
+
+function copyText(text, msg) {
+  function fallback() {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+    showToast(msg);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function() { showToast(msg); }).catch(fallback);
+  } else { fallback(); }
+}
+
+function copyRosterJson() {
+  var rows = filteredRoster();
+  if (rows.length) copyText(JSON.stringify(rows, null, 2), 'Roster JSON copied (' + rows.length + ')');
+}
+
+function csvCell(v) {
+  var s = String(v === null || v === undefined ? '' : v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;   // keep spreadsheets from running a cell as a formula
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+function downloadRosterCsv() {
+  var rows = filteredRoster();
+  if (!rows.length) return;
+  var lines = [['Name', 'Email', 'User ID', 'Roles', 'Status'].map(csvCell).join(',')];
+  rows.forEach(function(m) {
+    lines.push([rosterName(m), m.email || '', m.user_id || '', rosterShortRoles(m).join('; '), m.status || ''].map(csvCell).join(','));
+  });
+  var blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'roster.csv';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function() { URL.revokeObjectURL(a.href); }, 1000);
+}
+
+// ── Exchange renderer ─────────────────────────────
+
+function exchangesHtml(prefix, exchanges) {
+  var html = '';
+  exchanges.forEach(function(ex, i) {
+    var req = ex.request || {};
+    var resp = ex.response || {};
+    var method = req.method || ex.request_method || 'GET';
+    var status = (resp.status !== undefined ? resp.status : ex.response_status) || 0;
+    var isOk = status >= 200 && status < 300;
+    var url = req.url || ex.request_url || '';
+    var dur = ex.duration_ms ? Math.round(ex.duration_ms) + 'ms' : '';
+    var exId = prefix + '-ex-' + i;
+    var reqHeaders = req.headers || ex.request_headers || {};
+    var reqBody = req.body || ex.request_body;
+    var respHeaders = resp.headers || ex.response_headers || {};
+    var respBody = resp.body || ex.response_body;
+    var statusLabel = status === 0 ? 'browser POST' : String(status);
+    html += '<div class="exch-item">';
+    html += '<button type="button" class="exch-item-hdr" aria-expanded="false" aria-controls="' + exId + '" onclick="toggleEx(\'' + exId + '\')">';
+    html += '<span class="method-pill ' + esc(method) + '">' + esc(method) + '</span>';
+    html += '<span class="status-pill ' + (status === 0 ? 'status-info' : isOk ? 'status-ok' : 'status-err') + '">' + esc(statusLabel) + '</span>';
+    html += '<span class="exch-url" title="' + esc(url) + '">' + esc(url) + '</span>';
+    html += '<span class="exch-dur">' + esc(dur) + '</span>';
+    html += '</button>';
+    html += '<div class="exch-body" id="' + exId + '">';
+    html += '<div class="exch-section-label">Request Headers</div>';
+    html += '<div class="exch-pre">' + esc(JSON.stringify(reqHeaders, null, 2)) + '</div>';
+    if (reqBody) {
+      html += '<div class="exch-section-label">Request Body</div>';
+      html += '<div class="exch-pre">' + esc(typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody, null, 2)) + '</div>';
+    }
+    html += '<div class="exch-section-label">Response Headers</div>';
+    html += '<div class="exch-pre">' + esc(JSON.stringify(respHeaders, null, 2)) + '</div>';
+    if (respBody) {
+      html += '<div class="exch-section-label">Response Body / Note</div>';
+      html += '<div class="exch-pre">' + esc(typeof respBody === 'string' ? respBody : JSON.stringify(respBody, null, 2)) + '</div>';
+    }
+    html += '</div></div>';
+  });
+  return html;
+}
+
+function renderExchanges(containerId, exchanges) {
+  var el = document.getElementById(containerId);
+  exchanges = exchanges || [];
+  exchangeLog[containerId] = exchanges;
+  if (el) el.innerHTML = exchanges.length ? exchangesHtml(containerId, exchanges) : '<div class="hint">No exchanges recorded.</div>';
+  renderAllExchanges();
+}
+
+// The "HTTP exchanges" tab: every service's exchanges, grouped
+function renderAllExchanges() {
+  var el = document.getElementById('all-exchanges');
+  var total = 0, html = '';
+  Object.keys(EX_LABELS).forEach(function(k) {
+    var list = exchangeLog[k] || [];
+    if (!list.length) return;
+    total += list.length;
+    html += '<div class="sub-title">' + esc(EX_LABELS[k]) + ' (' + list.length + ')</div>' + exchangesHtml('all-' + k, list);
+  });
+  var badge = document.getElementById('tab-count-http');
+  if (badge) badge.textContent = String(total);
+  if (el) el.innerHTML = html || '<div class="hint">No exchanges recorded yet. Fetch the roster, submit a grade or send a deep link response and they appear here.</div>';
+}
+
+function toggleEx(id) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  var open = el.classList.toggle('open');
+  if (el.previousElementSibling) el.previousElementSibling.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function copyPayloadJson() {
+  if (launchData) copyText(JSON.stringify(launchData.payload || {}, null, 2), 'Payload JSON copied');
 }
 
 // ── Deep Linking ──────────────────────────────────
@@ -861,7 +1106,7 @@ function renderDlFields() {
     html += '<div class="form-row">';
     html += '<label>Target Link URI <span style="color:var(--accent);font-size:11px;font-weight:400">— must be this tool\'s own launch URL</span></label>';
     html += '<input type="text" id="dl-url" value="' + esc(toolUrl) + '">';
-    html += '<div style="font-size:11px;color:var(--dim);margin-top:4px">⚠ Do NOT use an external URL here (e.g. google.com). Blackboard maps this URI back to a registered placement — any other URL creates a broken link with "placement has been deleted".</div>';
+    html += '<div style="font-size:11px;color:var(--muted);margin-top:4px">⚠ Do NOT use an external URL here (e.g. google.com). Blackboard maps this URI back to a registered placement — any other URL creates a broken link with "placement has been deleted".</div>';
     html += '</div>';
     html += '<div class="form-row"><label>Custom Params (key=value, one per line)</label><input type="text" id="dl-custom" placeholder="param1=value1"></div>';
   } else if (dlContentType === 'link') {
@@ -960,55 +1205,6 @@ function sendDeepLink() {
     });
 }
 
-// ── Exchange renderer ─────────────────────────────
-
-function renderExchanges(containerId, exchanges) {
-  var el = document.getElementById(containerId);
-  if (!el || !exchanges.length) { if (el) el.innerHTML = '<div style="color:var(--dim);font-size:11px">No exchanges recorded.</div>'; return; }
-  var html = '';
-  exchanges.forEach(function(ex, i) {
-    var req = ex.request || {};
-    var resp = ex.response || {};
-    var method = req.method || ex.request_method || 'GET';
-    var status = (resp.status !== undefined ? resp.status : ex.response_status) || 0;
-    var isOk = status >= 200 && status < 300;
-    var url = req.url || ex.request_url || '';
-    var dur = ex.duration_ms ? Math.round(ex.duration_ms) + 'ms' : '';
-    var exId = containerId + '-ex-' + i;
-    var reqHeaders = req.headers || ex.request_headers || {};
-    var reqBody = req.body || ex.request_body;
-    var respHeaders = resp.headers || ex.response_headers || {};
-    var respBody = resp.body || ex.response_body;
-    var statusLabel = status === 0 ? 'browser POST' : String(status);
-    html += '<div class="exch-item">';
-    html += '<div class="exch-item-hdr" onclick="toggleEx(\'' + exId + '\')">';
-    html += '<span class="method-pill ' + esc(method) + '">' + esc(method) + '</span>';
-    html += '<span class="status-pill ' + (status === 0 ? 'status-info' : isOk ? 'status-ok' : 'status-err') + '">' + esc(statusLabel) + '</span>';
-    html += '<span class="exch-url" title="' + esc(url) + '">' + esc(url) + '</span>';
-    html += '<span class="exch-dur">' + esc(dur) + '</span>';
-    html += '</div>';
-    html += '<div class="exch-body" id="' + exId + '">';
-    html += '<div class="exch-section-label">Request Headers</div>';
-    html += '<div class="exch-pre">' + esc(JSON.stringify(reqHeaders, null, 2)) + '</div>';
-    if (reqBody) {
-      html += '<div class="exch-section-label">Request Body</div>';
-      html += '<div class="exch-pre">' + esc(typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody, null, 2)) + '</div>';
-    }
-    html += '<div class="exch-section-label">Response Headers</div>';
-    html += '<div class="exch-pre">' + esc(JSON.stringify(respHeaders, null, 2)) + '</div>';
-    if (respBody) {
-      html += '<div class="exch-section-label">Response Body / Note</div>';
-      html += '<div class="exch-pre">' + esc(typeof respBody === 'string' ? respBody : JSON.stringify(respBody, null, 2)) + '</div>';
-    }
-    html += '</div></div>';
-  });
-  el.innerHTML = html;
-}
-
-function toggleEx(id) {
-  var el = document.getElementById(id);
-  if (el) el.classList.toggle('open');
-}
 
 // ── JWT Decode ────────────────────────────────────
 
@@ -1029,14 +1225,14 @@ function copyTok() {
 function toggleDecode() {
   var el = document.getElementById('tool-tok-decoded');
   if (!el) return;
-  if (el.style.display !== 'none') { el.style.display = 'none'; return; }
+  if (el.style.display !== 'none' && el.innerHTML) { el.style.display = 'none'; return; }
   el.innerHTML = renderJwtDecoded(launchData.raw_token);
   el.style.display = 'block';
 }
 
 function renderJwtDecoded(raw) {
   var parts = (raw || '').split('.');
-  if (parts.length !== 3) return '<div style="color:var(--error);font-size:12px">Not a valid JWT</div>';
+  if (parts.length !== 3) return '<div style="color:var(--error);font-size:14px">Not a valid JWT</div>';
   function b64decode(s) {
     try { s = s.replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4)s+='='; return JSON.parse(atob(s)); } catch(e){return null;}
   }
@@ -1044,19 +1240,19 @@ function renderJwtDecoded(raw) {
     if (obj === null) return '<span style="color:#f87171">null</span>';
     var j = JSON.stringify(obj, null, 2).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     j = j.replace(/("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g, function(m){
-      if(/^"/.test(m)){if(/:$/.test(m))return '<span style="color:#94a3b8">'+m+'</span>';return '<span style="color:#86efac">'+m+'</span>';}
+      if(/^"/.test(m)){if(/:$/.test(m))return '<span style="color:#a3b1c6">'+m+'</span>';return '<span style="color:#86efac">'+m+'</span>';}
       if(/true|false/.test(m))return '<span style="color:#60a5fa">'+m+'</span>';
       if(/null/.test(m))return '<span style="color:#f87171">'+m+'</span>';
       return '<span style="color:#fbbf24">'+m+'</span>';
     });
-    return '<pre style="margin:0;white-space:pre-wrap;word-break:break-all;font-family:monospace;font-size:11px">'+j+'</pre>';
+    return '<pre style="margin:0;white-space:pre-wrap;word-break:break-all;font-family:monospace;font-size:13px">'+j+'</pre>';
   }
   var hdr = b64decode(parts[0]), pld = b64decode(parts[1]);
   var sigSnip = parts[2].substring(0,20)+'…'+parts[2].substring(parts[2].length-10);
   var s = '<div style="border:1px solid rgba(255,255,255,0.08);border-radius:6px;overflow:hidden">';
-  s += '<div style="background:rgba(6,182,212,0.08)"><div style="padding:5px 12px;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#06b6d4">Header</div><div style="padding:10px 12px">'+(hdr?colorize(hdr):esc(parts[0]))+'</div></div>';
-  s += '<div style="background:rgba(168,85,247,0.08)"><div style="padding:5px 12px;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#a855f7">Payload</div><div style="padding:10px 12px">'+(pld?colorize(pld):esc(parts[1]))+'</div></div>';
-  s += '<div style="background:rgba(239,68,68,0.08)"><div style="padding:5px 12px;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#ef4444">Signature</div><div style="padding:10px 12px;font-family:monospace;font-size:11px;opacity:0.7;color:#ef4444">'+esc(sigSnip)+'</div></div>';
+  s += '<div style="background:rgba(6,182,212,0.08)"><div style="padding:5px 12px;font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#06b6d4">Header</div><div style="padding:10px 12px">'+(hdr?colorize(hdr):esc(parts[0]))+'</div></div>';
+  s += '<div style="background:rgba(168,85,247,0.08)"><div style="padding:5px 12px;font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#a855f7">Payload</div><div style="padding:10px 12px">'+(pld?colorize(pld):esc(parts[1]))+'</div></div>';
+  s += '<div style="background:rgba(239,68,68,0.08)"><div style="padding:5px 12px;font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#fca5a5">Signature</div><div style="padding:10px 12px;font-family:monospace;font-size:13px;opacity:0.7;color:#fca5a5">'+esc(sigSnip)+'</div></div>';
   s += '</div>';
   return s;
 }
