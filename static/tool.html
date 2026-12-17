@@ -606,7 +606,7 @@ function renderTool() {
   } else {
     var scopes = Array.isArray(agsEp.scope) ? agsEp.scope : [];
     var AGS = 'https://purl.imsglobal.org/spec/lti-ags/scope/';
-    agsClaim = agsEp; agsLearner = !isPriv; agsSelected = agsEp.lineitem || ''; agsItems = [];
+    agsClaim = agsEp; agsLearner = !isPriv; agsSelected = agsEp.lineitem || ''; agsItems = []; agsOpened = false; agsNrps = hasNrps && isPriv; agsLiState = '';
     var canCreate = !agsLearner && !!agsEp.lineitems && scopes.indexOf(AGS + 'lineitem') !== -1;
     var li = '<div class="card-body"><ul class="li-list">';
     if (agsEp.lineitem) li += '<li><span class="li-label">Line item (this launch)</span><span class="li-url">' + esc(agsEp.lineitem) + '</span></li>';
@@ -635,15 +635,19 @@ function renderTool() {
     }
     li += '<div class="exchange-inline"><div class="exchange-inline-title">HTTP Exchanges</div><div id="ags-li-exchanges"></div></div></div>';
     var sf = '<div class="card-body">';
-    sf += '<div class="form-row"><label>Target line item</label><div class="kv"><span class="mono" id="ags-target" aria-live="polite"></span></div></div>';
-    sf += '<div class="form-cols">';
     if (agsLearner) {
-      sf += '<div class="form-row"><label>User</label><div class="mono" id="ags-user-shown"></div><div class="hint">Learners can only score themselves; the server uses the launch <code>sub</code>.</div></div>';
+      sf += '<div class="form-row"><label>Target line item</label><div class="kv"><span class="mono" id="ags-target" aria-live="polite"></span></div></div>';
+      sf += '<div class="form-cols"><div class="form-row"><label>User</label><div class="mono" id="ags-user-shown"></div><div class="hint">Learners can only score themselves; the server uses the launch <code>sub</code>.</div></div></div>';
     } else {
-      sf += '<div class="form-row"><label for="ags-user-select">User (from roster)</label><select id="ags-user-select" onchange="this.dataset.touched=1;updateAgsUser()"></select></div>';
-      sf += '<div class="form-row"><label for="ags-user-text">Or type a user id</label><input type="text" id="ags-user-text" placeholder="LTI user id" oninput="updateAgsUser()"></div>';
+      sf += '<div class="form-cols">';
+      sf += '<div class="form-row"><label for="ags-li-select">Line item</label><div style="display:flex;gap:8px;align-items:center"><select id="ags-li-select" style="flex:1;min-width:0" onchange="pickFromSelect()"></select>'
+        + '<button type="button" class="btn btn-secondary btn-sm" id="ags-reload" onclick="loadLineItems()"' + (agsEp.lineitems ? '' : ' disabled') + '>Reload</button></div>'
+        + '<div class="hint" id="ags-li-status" aria-live="polite"></div><div class="hint">Target: <span class="mono" id="ags-target"></span></div></div>';
+      sf += '<div class="form-row"><div id="ags-user-row"><label for="ags-user-select">Student</label><select id="ags-user-select" onchange="this.dataset.touched=1;updateAgsUser()"></select></div>'
+        + '<div id="ags-user-text-row" hidden style="margin-top:8px"><label for="ags-user-text">Student user id</label><input type="text" id="ags-user-text" placeholder="LTI user id" oninput="updateAgsUser()"></div>'
+        + '<div class="hint" id="ags-user-status" aria-live="polite"></div></div>';
+      sf += '</div>';
     }
-    sf += '</div>';
     if (!agsLearner) sf += '<div class="hint">Score is posted for LTI user id: <span class="mono" id="ags-user-shown"></span></div>';
     sf += '<div class="form-cols" style="margin-top:12px">';
     sf += '<div class="form-row"><label for="ags-score">Score (0–100)</label><input type="number" id="ags-score" min="0" max="100" value="85" step="1"></div>';
@@ -736,7 +740,7 @@ function renderTool() {
 
   document.getElementById('main').innerHTML = html;
   if (dlShown) renderDlFields();
-  if (hasAgs) refreshAgsUsers();
+  if (hasAgs) { agsRenderLiSelect(); refreshAgsUsers(); }
   var decoded = document.getElementById('tool-tok-decoded');
   if (decoded) decoded.innerHTML = renderJwtDecoded(d.raw_token);
   if (rosterMembers) renderRosterTable();
@@ -758,6 +762,7 @@ function showTab(id, focus) {
     document.getElementById('panel-' + t).hidden = !on;
   });
   try { sessionStorage.setItem(tabStoreKey(), id); } catch (e) {}
+  if (id === 'grades') agsOnOpen();
   if (focus) document.getElementById('tab-' + id).focus();
 }
 
@@ -913,16 +918,27 @@ function agsPost(path, body) {
 // The line item a score or result call targets: the picked one, else the claim's own
 function agsTarget() { return agsSelected || (agsClaim && agsClaim.lineitem) || ''; }
 
+var agsOpened = false, agsNrps = false, agsLiState = '';
+var rosterState = '', rosterError = '';
+var AGS_OTHER = '__other', AGS_ME = '__me';
+
 function agsUserId() {
   var payload = (launchData && launchData.payload) || {};
   if (agsLearner) return payload.sub || '';
-  var t = document.getElementById('ags-user-text');
-  if (t && t.value.trim()) return t.value.trim();
   var sel = document.getElementById('ags-user-select');
-  return (sel && sel.value) || payload.sub || '';
+  var t = document.getElementById('ags-user-text');
+  var tv = t ? t.value.trim() : '';
+  if (!agsNrps) return tv || payload.sub || '';
+  if (!sel) return tv || payload.sub || '';
+  if (sel.value === AGS_OTHER) return tv;
+  if (sel.value === AGS_ME) return payload.sub || '';
+  return sel.value || '';
 }
 
 function updateAgsUser() {
+  var sel = document.getElementById('ags-user-select');
+  var tr = document.getElementById('ags-user-text-row');
+  if (tr) tr.hidden = !(sel && sel.value === AGS_OTHER) && agsNrps;
   var u = agsUserId();
   var el = document.getElementById('ags-user-shown');
   if (el) el.textContent = u || 'none';
@@ -942,26 +958,87 @@ function updateAgsTarget() {
   var vb = document.getElementById('ags-view'); if (vb) vb.disabled = !t;
 }
 
-// Fill the user select from the roster (if fetched); default to the first Learner
+// The Line item select: every loaded line item, plus the claim's own, in sync with agsSelected
+function agsRenderLiSelect() {
+  var sel = document.getElementById('ags-li-select');
+  if (!sel) return;
+  var claimLi = agsClaim && agsClaim.lineitem;
+  var html = '<option value="">' + (agsLiState === 'loading' ? 'Loading line items…' : 'Select a line item…') + '</option>';
+  var seen = false;
+  function opt(it, mine) {
+    var seg = agsLastSeg(it.id);
+    return '<option value="' + esc(it.id) + '"' + (it.id === agsSelected ? ' selected' : '') + '>'
+      + esc((mine ? "This link's line item: " : '') + (it.label || seg) + ' · max ' + (it.scoreMaximum != null ? it.scoreMaximum : '—') + ' · ' + seg) + '</option>';
+  }
+  agsItems.forEach(function(it) { if (it.id === claimLi) seen = true; });
+  if (claimLi && !seen) html += opt({ id: claimLi, label: '', scoreMaximum: null }, true);
+  agsItems.forEach(function(it) { if (it.id) html += opt(it, it.id === claimLi); });
+  sel.innerHTML = html;
+  sel.value = agsSelected || '';
+  var st = document.getElementById('ags-li-status');
+  if (st) st.textContent = agsLiState === 'loading' ? 'Loading line items…'
+    : agsLiState === 'error' ? 'Could not load line items (see the Line items card).'
+    : agsLiState === 'done' ? (agsItems.length + ' line item(s) loaded' + (agsItems.length ? '' : ': none yet, create one in the Line items card')) : '';
+}
+
+function agsSyncRadios() {
+  agsItems.forEach(function(it, i) { var r = document.getElementById('ags-pick-' + i); if (r) r.checked = it.id === agsSelected; });
+}
+
+function pickFromSelect() {
+  var sel = document.getElementById('ags-li-select');
+  agsSelected = (sel && sel.value) || '';
+  agsSyncRadios();
+  updateAgsTarget();
+}
+
+function isLearnerMember(m) {
+  return (m.roles || []).some(function(r) { return /Learner/.test(String(r)); });
+}
+
+// Fill the Student select from the roster: Learners first (default: the first), other members, then free text and "Me"
 function refreshAgsUsers() {
   var sel = document.getElementById('ags-user-select');
   if (!sel) { updateAgsUser(); return; }
   var payload = (launchData && launchData.payload) || {};
-  var prev = sel.value, html = '', firstLearner = '', n = 0;
+  var row = document.getElementById('ags-user-row'), status = document.getElementById('ags-user-status');
+  var tl = document.querySelector('label[for="ags-user-text"]');
+  if (!agsNrps) {
+    if (row) row.hidden = true;
+    if (tl) tl.textContent = 'Student user id';
+    var tx = document.getElementById('ags-user-text');
+    if (tx && !tx.value && payload.sub) tx.value = payload.sub;
+    if (status) status.textContent = 'No roster in this launch (the NRPS claim is missing or needs an instructor role): type a user id; default is the launch user.';
+    updateAgsUser();
+    return;
+  }
+  var prev = sel.value, learners = '', others = '', firstLearner = '', nl = 0;
   (rosterMembers || []).forEach(function(m) {
     if (!m.user_id) return;
-    var roles = rosterShortRoles(m);
-    var who = (typeof rosterName === 'function' ? rosterName(m) : '') || m.email || '';
-    if (who === '—') who = m.email || '';
-    if (!firstLearner && roles.indexOf('Learner') !== -1) firstLearner = m.user_id;
-    html += '<option value="' + esc(m.user_id) + '">' + esc((who ? who + ' · ' : '') + m.user_id + ' (' + (roles.join(', ') || 'no role') + ')') + '</option>';
-    n++;
+    var who = m.name || [m.given_name, m.family_name].filter(Boolean).join(' ') || m.email || '';
+    var o = '<option value="' + esc(m.user_id) + '">' + esc((who ? who + ' (' + m.user_id + ')' : m.user_id)) + '</option>';
+    if (isLearnerMember(m)) { learners += o; nl++; if (!firstLearner) firstLearner = m.user_id; }
+    else others += o;
   });
-  if (payload.sub) html += '<option value="' + esc(payload.sub) + '">' + esc(payload.sub) + ' (you)</option>';
+  var html = learners + (others ? '<optgroup label="Other members">' + others + '</optgroup>' : '')
+    + '<option value="' + AGS_OTHER + '">Type a user id…</option>'
+    + '<option value="' + AGS_ME + '">Me (launch user)' + (payload.sub ? ' (' + esc(payload.sub) + ')' : '') + '</option>';
   sel.innerHTML = html;
-  var want = (sel.dataset.touched && prev) || firstLearner || payload.sub || '';
-  if (want) sel.value = want;
+  var want = (sel.dataset.touched && prev) || firstLearner || AGS_ME;
+  sel.value = want;
+  if (sel.value !== want) sel.value = AGS_ME;
+  if (status) status.textContent = rosterState === 'loading' ? 'Loading students…'
+    : rosterState === 'error' ? 'Could not load students: ' + rosterError
+    : rosterState === 'done' ? (nl ? nl + ' student(s)' : 'No students enrolled yet') : '';
   updateAgsUser();
+}
+
+// First time the Grades tab opens: load line items and the roster (once per render)
+function agsOnOpen() {
+  if (agsOpened || !agsClaim || agsLearner) return;
+  agsOpened = true;
+  if (agsClaim.lineitems) loadLineItems(true);
+  if (agsNrps && !rosterMembers && rosterState !== 'loading') fetchRoster();
 }
 
 function renderLineItems() {
@@ -983,22 +1060,29 @@ function renderLineItems() {
 
 function pickLineItem(i) {
   agsSelected = (agsItems[i] || {}).id || '';
+  agsRenderLiSelect();
   updateAgsTarget();
 }
 
-function loadLineItems(quiet, thenSelect) {
+function loadLineItems(quiet, thenSelect, created) {
   if (!launchData || !agsClaim) return Promise.resolve();
   var el = document.getElementById('ags-li-result');
   if (el && !quiet) el.innerHTML = '<div class="result-box">Loading line items…</div>';
+  agsLiState = 'loading'; agsRenderLiSelect();
   return agsPost('/api/ags/lineitems', {}).then(function(res) {
-    if (!res.ok) { if (el) agsErr(el, res.data); return; }
+    if (!res.ok) { agsLiState = 'error'; agsRenderLiSelect(); if (el) agsErr(el, res.data); return; }
     var d = res.data.lineitems;
     agsItems = Array.isArray(d) ? d : (d && Array.isArray(d.lineitems) ? d.lineitems : []);
-    if (thenSelect) agsSelected = thenSelect;
+    if (thenSelect) {
+      agsSelected = thenSelect;
+      if (!agsItems.some(function(it) { return it.id === thenSelect; })) agsItems.push(created || { id: thenSelect });
+    }
+    agsLiState = 'done';
     renderLineItems();
+    agsRenderLiSelect();
     updateAgsTarget();
     renderExchanges('ags-li-exchanges', res.data.exchanges || []);
-  }).catch(function(e) { if (el) el.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
+  }).catch(function(e) { agsLiState = 'error'; agsRenderLiSelect(); if (el) el.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
 }
 
 function createLineItem() {
@@ -1017,8 +1101,14 @@ function createLineItem() {
     if (!res.ok) { agsErr(resEl, res.data); return; }
     resEl.innerHTML = '<div class="result-box result-ok">Created "' + esc(res.data.label || label) + '"</div>';
     renderExchanges('ags-li-exchanges', res.data.exchanges || []);
-    return loadLineItems(true, res.data.id || '');
+    return loadLineItems(true, res.data.id || '', res.data.id ? { id: res.data.id, label: res.data.label || label, scoreMaximum: res.data.scoreMaximum != null ? res.data.scoreMaximum : max } : null);
   }).catch(function(e) { resEl.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
+}
+
+function agsNameFor(uid) {
+  var m = (rosterMembers || []).filter(function(x) { return x.user_id && x.user_id === uid || (uid && x.user_id && String(uid).replace(/.*\//, '') === x.user_id); })[0];
+  var n = m && (m.name || [m.given_name, m.family_name].filter(Boolean).join(' ') || m.email);
+  return n ? '<br><span class="hint">' + esc(n) + '</span>' : '';
 }
 
 function viewResults() {
@@ -1034,7 +1124,7 @@ function viewResults() {
     if (!rows.length) { el.innerHTML = '<div class="result-box">No results for this line item.</div>'; return; }
     var h = '<div class="table-wrap" tabindex="0" role="region" aria-label="Results"><table class="roster-table" style="min-width:480px"><thead><tr><th scope="col">userId</th><th scope="col">resultScore</th><th scope="col">resultMaximum</th><th scope="col">comment</th></tr></thead><tbody>';
     rows.forEach(function(r) {
-      h += '<tr><td class="mono">' + esc(r.userId || '—') + '</td><td>' + esc(r.resultScore != null ? r.resultScore : '—') + '</td><td>' + esc(r.resultMaximum != null ? r.resultMaximum : '—') + '</td><td>' + esc(r.comment || '—') + '</td></tr>';
+      h += '<tr><td class="mono">' + esc(r.userId || '—') + agsNameFor(r.userId) + '</td><td>' + esc(r.resultScore != null ? r.resultScore : '—') + '</td><td>' + esc(r.resultMaximum != null ? r.resultMaximum : '—') + '</td><td>' + esc(r.comment || '—') + '</td></tr>';
     });
     el.innerHTML = h + '</tbody></table></div>';
   }).catch(function(e) { el.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>'; });
@@ -1129,12 +1219,13 @@ function renderRosterTable() {
 }
 
 function fetchRoster() {
-  if (!launchData) return;
+  if (!launchData) return Promise.resolve();
   var limit = document.getElementById('nrps-limit').value;
   var resEl = document.getElementById('nrps-result');
   resEl.innerHTML = '<div class="result-box">Fetching roster…</div>';
+  rosterState = 'loading'; refreshAgsUsers();
   var body = { launch_id: launchData.id };
-  apiFetch(BACKEND_URL + '/api/nrps/memberships', {
+  return apiFetch(BACKEND_URL + '/api/nrps/memberships', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
@@ -1145,18 +1236,21 @@ function fetchRoster() {
       if (!res.ok) {
         var d = data.detail;
         resEl.innerHTML = '<div class="result-box result-err">' + esc(typeof d === 'string' ? d : JSON.stringify(d || data, null, 2)) + '</div>';
+        rosterState = 'error'; rosterError = typeof d === 'string' ? d : 'request failed'; refreshAgsUsers();
         return;
       }
       var members = Array.isArray(data.members) ? data.members : [];
       // The limit is applied here (the server returns the whole roster); the role filter and search work live on the table
       if (limit) members = members.slice(0, parseInt(limit));
       rosterMembers = members;
+      rosterState = 'done';
       renderRosterTable();
       refreshAgsUsers();
       renderExchanges('nrps-exchanges', data.exchanges || []);
     })
     .catch(function(e) {
       resEl.innerHTML = '<div class="result-box result-err">Error: ' + esc(String(e)) + '</div>';
+      rosterState = 'error'; rosterError = String(e); refreshAgsUsers();
     });
 }
 
