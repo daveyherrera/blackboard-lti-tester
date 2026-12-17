@@ -2,7 +2,7 @@
 BB LTI 1.3 Tester — FastAPI backend
 """
 from __future__ import annotations
-import asyncio, ipaddress, json, os, re, secrets, socket, time, uuid
+import asyncio, csv, datetime, io, ipaddress, json, os, re, secrets, socket, time, uuid
 from pathlib import Path
 from typing import Optional
 
@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
 from fastapi import Depends, FastAPI, Request, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse
+from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 import jwt
 from jwt import PyJWK
@@ -481,10 +481,19 @@ def launch_is_privileged(launch: dict) -> bool:
                for r in roles)
 
 
+def token_matches(launch: dict | None, token: str) -> bool:
+    """True when `token` is this launch's unexpired token. Same answer for no launch and wrong token."""
+    stored = (launch or {}).get("token_hash", "")
+    return bool(token) and bool(stored) and hmac.compare_digest(
+        hashlib.sha256(token.encode()).hexdigest().encode(), stored.encode()
+    ) and time.time() <= (launch or {}).get("token_expires_at", 0)
+
+
 def authorize_launch(request: Request, launch_id: str, *, require_valid: bool = True,
-                     privileged_only: bool = False) -> dict:
+                     privileged_only: bool = False, token: str | None = None) -> dict:
     """
-    Launch-scoped access: the local dashboard, or a caller holding this launch's X-Launch-Token.
+    Launch-scoped access: the local dashboard, or a caller holding this launch's X-Launch-Token
+    (or, for plain form posts that cannot send headers, the `token` argument taken from the form).
     With require_valid, launches that failed validation cannot use service or deep-link routes.
     With privileged_only, a token holder must also be an instructor/admin/TA (the dashboard is exempt).
     Sets request.state.via_token so routes can tell the two apart.
@@ -493,14 +502,10 @@ def authorize_launch(request: Request, launch_id: str, *, require_valid: bool = 
     if is_dashboard_request(request):
         launch = get_launch_or_404(launch_id)
     else:
-        token = request.headers.get("x-launch-token", "")
+        if token is None:
+            token = request.headers.get("x-launch-token", "")
         launch = next((l for l in launches if l["id"] == launch_id), None)
-        stored = (launch or {}).get("token_hash", "")
-        # Same answer for "no such launch" and "wrong token" so ids cannot be probed
-        ok = bool(token) and bool(stored) and hmac.compare_digest(
-            hashlib.sha256(token.encode()).hexdigest().encode(), stored.encode()
-        ) and time.time() <= (launch or {}).get("token_expires_at", 0)
-        if not ok:
+        if not token_matches(launch, token):
             raise HTTPException(status_code=403, detail="Launch token required")
         request.state.via_token = True
     if require_valid and launch.get("valid") is not True:
@@ -1379,6 +1384,54 @@ async def api_ags_results(request: Request):
         "results": r.json(),
         "exchanges": get_exchanges_by_ids(ex_ids),
     }
+
+
+ROSTER_CSV_MAX_BYTES = 2 * 1024 * 1024
+_CSV_FORMULA_RE = re.compile(r"[=+\-@\t\r]")
+
+
+def neutralize_csv_formulas(text: str) -> str:
+    """Prefix any cell starting with = + - @ (or tab/CR) with ' so spreadsheets do not run it. Idempotent."""
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+    for row in csv.reader(io.StringIO(text, newline="")):
+        writer.writerow(["'" + c if c and _CSV_FORMULA_RE.match(c[0]) else c for c in row])
+    return out.getvalue()
+
+
+def roster_csv_name(launch: dict) -> str:
+    payload = launch.get("payload") or {}
+    ctx = payload.get("https://purl.imsglobal.org/spec/lti/claim/context") or {}
+    params = launch.get("params") or {}
+    label = ctx.get("label") or ctx.get("id") or params.get("context_label") or params.get("context_id") or "course"
+    label = re.sub(r"[^A-Za-z0-9._-]", "_", str(label))[:60].strip(".") or "course"
+    return f"roster-{label}-{datetime.date.today():%Y%m%d}.csv"
+
+
+@app.post("/api/nrps/roster.csv")
+async def api_nrps_roster_csv(request: Request):
+    """Roster CSV as a real download. A form post lets Content-Disposition name the file inside iframes."""
+    try:
+        declared = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        declared = 0
+    if declared > ROSTER_CSV_MAX_BYTES * 3:
+        raise HTTPException(status_code=413, detail="CSV too large")
+    form = await request.form(max_part_size=ROSTER_CSV_MAX_BYTES * 3)
+    launch_id, token, content = (str(form.get(k) or "") for k in ("launch_id", "launch_token", "csv"))
+    launch = authorize_launch(request, launch_id, privileged_only=True, token=token)
+    if len(content.encode("utf-8")) > ROSTER_CSV_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="CSV too large")
+    body = "\ufeff" + neutralize_csv_formulas(content.lstrip("\ufeff"))
+    return Response(
+        content=body.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{roster_csv_name(launch)}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post("/api/nrps/memberships")

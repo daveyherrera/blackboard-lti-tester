@@ -1286,7 +1286,18 @@ function downloadRosterCsv() {
   rows.forEach(function(m) {
     lines.push([rosterName(m), m.email || '', m.user_id || '', rosterShortRoles(m).join('; '), m.status || ''].map(csvCell).join(','));
   });
-  var blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  var csv = lines.join('\r\n');
+  if (launchToken && launchId) {
+    // Server-side download: Content-Disposition names the file even inside a cross-origin iframe
+    var f = document.createElement('form');
+    f.method = 'POST'; f.action = BACKEND_URL + '/api/nrps/roster.csv'; f.target = '_self'; f.style.display = 'none';
+    [['launch_id', launchId], ['launch_token', launchToken], ['csv', csv]].forEach(function(kv) {
+      var i = document.createElement('input'); i.type = 'hidden'; i.name = kv[0]; i.value = kv[1]; f.appendChild(i);
+    });
+    document.body.appendChild(f); f.submit(); document.body.removeChild(f);
+    return;
+  }
+  var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
   var a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'roster.csv';
