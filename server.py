@@ -20,21 +20,17 @@ from jwt.exceptions import PyJWTError, InvalidSignatureError, DecodeError
 import base64, hashlib, hmac
 from urllib.parse import quote, parse_qsl, urlsplit, urlunsplit, urlencode
 
+from store import STATE_TTL, Store, make_store
+
 # ── Config ──────────────────────────────────────────────────────────────────
 
 KEYS_DIR = Path("keys")
-SETTINGS_FILE = Path("settings.json")
-MAX_LAUNCHES = 100
-MAX_EXCHANGES = 300
-STATE_TTL = 300       # 5 minutes
 JWKS_CACHE_TTL = 3600 # 1 hour
 JWKS_FORCE_MIN_INTERVAL = 60  # a forced refetch (unknown kid) at most once per minute
-MAX_PENDING_STATES = 500
 MAX_NRPS_PAGES = 20
 LAUNCH_TOKEN_TTL = 2 * 3600   # seconds a launch token stays usable
 OIDC_LOGIN_LIMIT = 30         # per client address ...
 OIDC_LOGIN_WINDOW = 60        # ... per this many seconds
-MAX_OIDC_CALLERS = 10_000     # tracked callers, oldest dropped
 PRIVILEGED_ROLES = {"Instructor", "Administrator", "TeachingAssistant"}
 # Origins allowed to call the management API from a browser (dashboard on GitHub Pages or served locally)
 ALLOWED_ORIGINS = [
@@ -66,14 +62,9 @@ LTI1P1_CLAIM = "https://purl.imsglobal.org/spec/lti/claim/lti1p1"
 
 # ── In-memory state ──────────────────────────────────────────────────────────
 
-pending_states: dict[str, dict] = {}
-launches: list[dict] = []
-exchanges: list[dict] = []  # HTTP exchange log, newest first
+store: Store = make_store()  # settings, OIDC states, launches, exchange log, tokens, rate limits, nonces
 jwks_cache: dict = {"keys": None, "fetched_at": 0, "last_forced": 0}
-_token_cache: dict = {}  # scope_key -> {access_token, expires_at}
-config: dict = {}
-_oidc_hits: dict[str, list] = {}  # client address -> recent /oidc-login timestamps
-_lti11_nonces: dict[str, float] = {}  # "key:nonce" -> time seen
+config: dict = {}  # in-process copy of the stored settings; kept in step by startup and /api/config
 
 # ── Redaction helpers ─────────────────────────────────────────────────────────
 
@@ -234,35 +225,21 @@ async def logged_request(
         exchange["ok"] = False
         exchange["duration_ms"] = duration_ms
         exchange["error"] = str(e)
-        exchanges.insert(0, exchange)
-        if len(exchanges) > MAX_EXCHANGES:
-            exchanges.pop()
+        await store.add_exchange(exchange)
         raise
 
-    exchanges.insert(0, exchange)
-    if len(exchanges) > MAX_EXCHANGES:
-        exchanges.pop()
+    await store.add_exchange(exchange)
     return r, exchange_id
 
 
-def get_exchanges_by_ids(ids: list[str]) -> list[dict]:
-    id_to_ex = {ex["id"]: ex for ex in exchanges}
+async def get_exchanges_by_ids(ids: list[str]) -> list[dict]:
+    id_to_ex = {ex["id"]: ex for ex in await store.list_exchanges()}
     return [id_to_ex[i] for i in ids if i in id_to_ex]
 
 # ── Startup helpers ───────────────────────────────────────────────────────────
 
-def load_config() -> dict:
-    if SETTINGS_FILE.exists():
-        try:
-            return {**DEFAULT_CONFIG, **json.loads(SETTINGS_FILE.read_text())}
-        except Exception:
-            pass
-    return dict(DEFAULT_CONFIG)
-
-
-def save_config(data: dict):
-    SETTINGS_FILE.write_text(json.dumps(data, indent=2))
-    os.chmod(SETTINGS_FILE, 0o600)
+async def load_config() -> dict:
+    return {**DEFAULT_CONFIG, **await store.get_config()}
 
 
 def ensure_keys() -> tuple[bytes, bytes]:
@@ -372,7 +349,7 @@ async def get_service_token(
     Returns (access_token, exchange_id_or_None_if_cached).
     """
     scope_str = " ".join(sorted(scopes))
-    cached = _token_cache.get(scope_str)
+    cached = await store.get_token(scope_str)
     if cached and time.time() < cached["expires_at"] - 30:
         return cached["access_token"], None  # served from cache
 
@@ -413,15 +390,15 @@ async def get_service_token(
     )
     r.raise_for_status()
     data = r.json()
-    _token_cache[scope_str] = {
+    await store.put_token(scope_str, {
         "access_token": data["access_token"],
         "expires_at": time.time() + data.get("expires_in", 3600),
-    }
+    })
     return data["access_token"], ex_id
 
 
-def get_launch_or_404(launch_id: str) -> dict:
-    launch = next((l for l in launches if l["id"] == launch_id), None)
+async def get_launch_or_404(launch_id: str) -> dict:
+    launch = await store.get_launch(launch_id)
     if not launch:
         raise HTTPException(status_code=404, detail="Launch not found")
     return launch
@@ -489,7 +466,7 @@ def token_matches(launch: dict | None, token: str) -> bool:
     ) and time.time() <= (launch or {}).get("token_expires_at", 0)
 
 
-def authorize_launch(request: Request, launch_id: str, *, require_valid: bool = True,
+async def authorize_launch(request: Request, launch_id: str, *, require_valid: bool = True,
                      privileged_only: bool = False, token: str | None = None) -> dict:
     """
     Launch-scoped access: the local dashboard, or a caller holding this launch's X-Launch-Token
@@ -500,11 +477,11 @@ def authorize_launch(request: Request, launch_id: str, *, require_valid: bool = 
     """
     request.state.via_token = False
     if is_dashboard_request(request):
-        launch = get_launch_or_404(launch_id)
+        launch = await get_launch_or_404(launch_id)
     else:
         if token is None:
             token = request.headers.get("x-launch-token", "")
-        launch = next((l for l in launches if l["id"] == launch_id), None)
+        launch = await store.get_launch(launch_id)
         if not token_matches(launch, token):
             raise HTTPException(status_code=403, detail="Launch token required")
         request.state.via_token = True
@@ -640,7 +617,7 @@ async def validate_lti_jwt(
 
 # ── LTI 1.1 (OAuth 1.0a) ─────────────────────────────────────────────────────
 
-def ensure_lti11_credentials():
+async def ensure_lti11_credentials():
     """Generate and persist the LTI 1.1 key/secret if they are not set yet."""
     changed = False
     if not config.get("lti11_key"):
@@ -650,7 +627,7 @@ def ensure_lti11_credentials():
         config["lti11_secret"] = secrets.token_urlsafe(32)
         changed = True
     if changed:
-        save_config(config)
+        await store.save_config(config)
 
 
 def is_local_request(request: Request) -> bool:
@@ -696,7 +673,7 @@ def oauth_sign_hmac_sha1(base: str, consumer_secret: str, token_secret: str = ""
     return base64.b64encode(hmac.new(key, base.encode(), hashlib.sha1).digest()).decode()
 
 
-def lti11_verify(method: str, candidate_urls: list[str], params: list[tuple[str, str]],
+async def lti11_verify(method: str, candidate_urls: list[str], params: list[tuple[str, str]],
                  consumer_key: str, consumer_secret: str) -> tuple[bool, str, str]:
     """Returns (ok, reason, url_that_matched). Checks key, signature method, timestamp, nonce, signature."""
     d = dict(params)
@@ -729,13 +706,9 @@ def lti11_verify(method: str, candidate_urls: list[str], params: list[tuple[str,
         return False, ("Signature mismatch — wrong secret, a modified parameter, or the launch URL "
                        "Blackboard signed differs from: " + ", ".join(candidate_urls)), ""
     # Nonce is consumed only for a correctly signed request, so forged requests cannot burn nonces
-    now = time.time()
-    for k in [k for k, t in _lti11_nonces.items() if now - t > LTI11_NONCE_TTL]:
-        _lti11_nonces.pop(k, None)
     nk = f"{consumer_key}:{nonce}"
-    if nk in _lti11_nonces:
+    if not await store.nonce_add_if_absent(nk, LTI11_NONCE_TTL):
         return False, "oauth_nonce already used — replayed request", matched
-    _lti11_nonces[nk] = now
     return True, "", matched
 
 
@@ -787,13 +760,7 @@ def verify_lti1p1_consumer_key_sign(payload: dict, client_id: str) -> Optional[d
 async def cleanup_expired_states():
     while True:
         await asyncio.sleep(60)
-        now = time.time()
-        expired = [
-            s for s, d in pending_states.items()
-            if now - d["initiated_at"] > STATE_TTL
-        ]
-        for s in expired:
-            pending_states.pop(s, None)
+        await store.purge()
 
 # ── App ──────────────────────────────────────────────────────────────────────
 
@@ -814,10 +781,8 @@ _jwks_response: dict = {}
 @app.on_event("startup")
 async def startup():
     global config, _pub_pem, _jwks_response
-    config = load_config()
-    if SETTINGS_FILE.exists():
-        os.chmod(SETTINGS_FILE, 0o600)
-    ensure_lti11_credentials()
+    config = await load_config()
+    await ensure_lti11_credentials()
     _, _pub_pem = ensure_keys()
     _jwks_response = public_key_to_jwks(_pub_pem)
     asyncio.create_task(cleanup_expired_states())
@@ -831,15 +796,8 @@ async def oidc_login(request: Request):
     """Step 1: Receive OIDC initiation from Blackboard."""
     # uvicorn already resolves the real client from the proxy chain; a client-supplied X-Forwarded-For is not trusted here
     caller = request.client.host if request.client else ""
-    now = time.time()
-    hits = [t for t in _oidc_hits.pop(caller, []) if now - t < OIDC_LOGIN_WINDOW]
-    if len(hits) >= OIDC_LOGIN_LIMIT:
-        _oidc_hits[caller] = hits
+    if not await store.rate_hit(caller, OIDC_LOGIN_LIMIT, OIDC_LOGIN_WINDOW):
         return HTMLResponse("Too many login attempts, slow down.", status_code=429)
-    hits.append(now)
-    _oidc_hits[caller] = hits  # re-inserted last, so the dict stays ordered by recency
-    while len(_oidc_hits) > MAX_OIDC_CALLERS:
-        _oidc_hits.pop(next(iter(_oidc_hits)), None)
 
     p = request.query_params
     login_hint = p.get("login_hint", "")
@@ -856,16 +814,14 @@ async def oidc_login(request: Request):
 
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
-    pending_states[state] = {
+    await store.put_state(state, {
         "nonce": nonce,
         "initiated_at": time.time(),
         "login_hint": login_hint,
         "lti_message_hint": lti_message_hint,
         "target_link_uri": target_link_uri,
         "client_id": client_id,
-    }
-    while len(pending_states) > MAX_PENDING_STATES:
-        pending_states.pop(next(iter(pending_states)), None)  # drop the oldest
+    }, STATE_TTL)
 
     redirect_uri = f"{PUBLIC_BACKEND_URL}/redirect"
 
@@ -909,9 +865,7 @@ async def oidc_login(request: Request):
         "duration_ms": 0,
         "error": None,
     }
-    exchanges.insert(0, oidc_exchange)
-    if len(exchanges) > MAX_EXCHANGES:
-        exchanges.pop()
+    await store.add_exchange(oidc_exchange)
 
     return RedirectResponse(url=f"{oidc_auth_url}?{params}", status_code=302)
 
@@ -923,7 +877,7 @@ async def lti_redirect(
     state: str = Form(...),
 ):
     """Step 2: Receive id_token POST from Blackboard, validate, store, redirect to SPA."""
-    state_data = pending_states.pop(state, None)
+    state_data = await store.pop_state(state)
 
     launch_id = str(uuid.uuid4())[:8]
     received_at = time.time()
@@ -949,9 +903,7 @@ async def lti_redirect(
                 "step3_token_received": received_at,
             },
         }
-        launches.insert(0, launch)
-        if len(launches) > MAX_LAUNCHES:
-            launches.pop()
+        await store.add_launch(launch)
         return RedirectResponse(
             url=launch_redirect_url(launch_id, token, "&error=invalid_state"),
             status_code=302,
@@ -997,9 +949,7 @@ async def lti_redirect(
         "duration_ms": 0,
         "error": None if is_valid else error,
     }
-    exchanges.insert(0, bb_exchange)
-    if len(exchanges) > MAX_EXCHANGES:
-        exchanges.pop()
+    await store.add_exchange(bb_exchange)
 
     # A token whose signature did not verify is not kept: only the error and the header are stored
     launch = {
@@ -1018,9 +968,7 @@ async def lti_redirect(
         "target_link_uri": (payload or {}).get("https://purl.imsglobal.org/spec/lti/claim/target_link_uri", ""),
         "lti1p1": verify_lti1p1_consumer_key_sign(payload, config.get("client_id", "")),
     }
-    launches.insert(0, launch)
-    if len(launches) > MAX_LAUNCHES:
-        launches.pop()
+    await store.add_launch(launch)
 
     suffix = "" if is_valid else "&error=validation_failed"
     return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=302)
@@ -1050,7 +998,7 @@ async def lti11_launch(request: Request):
 
     msg_type = d.get("lti_message_type", "")
     version = d.get("lti_version", "")
-    ok, reason, matched = lti11_verify(
+    ok, reason, matched = await lti11_verify(
         "POST", candidates, all_params, config.get("lti11_key", ""), config.get("lti11_secret", "")
     )
     if ok and msg_type not in ("basic-lti-launch-request", "ContentItemSelectionRequest"):
@@ -1089,9 +1037,7 @@ async def lti11_launch(request: Request):
         "note": ("ContentItemSelectionRequest received and recorded; not implemented by this tool"
                  if msg_type == "ContentItemSelectionRequest" else ""),
     }
-    launches.insert(0, launch)
-    if len(launches) > MAX_LAUNCHES:
-        launches.pop()
+    await store.add_launch(launch)
 
     suffix = "" if ok else "&error=validation_failed"
     return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=303)
@@ -1116,9 +1062,9 @@ async def api_status():
         "server": "running",
         "ngrok_url": ngrok_url,
         "config_complete": config_complete,
-        "pending_states": len(pending_states),
-        "launch_count": len(launches),
-        "exchange_count": len(exchanges),
+        "pending_states": await store.count_states(),
+        "launch_count": len(await store.list_launches()),
+        "exchange_count": len(await store.list_exchanges()),
         "registration_urls": {
             "oidc_login": f"{ngrok_url}/oidc-login" if ngrok_url else None,
             "redirect": f"{ngrok_url}/redirect" if ngrok_url else None,
@@ -1132,19 +1078,19 @@ async def api_status():
 async def api_launches():
     return [
         {k: v for k, v in l.items() if k not in ("raw_token", "token_hash", "token_expires_at")}
-        for l in launches
+        for l in await store.list_launches()
     ]
 
 
 @app.get("/api/launches/{launch_id}")
 async def api_launch_detail(request: Request, launch_id: str):
     # Invalid launches stay viewable (that is how their error is shown); they just cannot use services
-    return public_launch(authorize_launch(request, launch_id, require_valid=False))
+    return public_launch(await authorize_launch(request, launch_id, require_valid=False))
 
 
 @app.delete("/api/launches", dependencies=[Depends(require_dashboard)])
 async def api_clear_launches():
-    launches.clear()
+    await store.clear_launches()
     return {"ok": True}
 
 
@@ -1168,8 +1114,8 @@ async def api_save_config(request: Request):
         if not new.get(k) or new.get(k) == "********":
             new[k] = config.get(k, "")
     config = new
-    ensure_lti11_credentials()
-    save_config(config)
+    await ensure_lti11_credentials()
+    await store.save_config(config)
     return {"ok": True}
 
 
@@ -1187,12 +1133,12 @@ async def health():
 
 @app.get("/api/exchanges", dependencies=[Depends(require_dashboard)])
 async def api_exchanges():
-    return exchanges
+    return await store.list_exchanges()
 
 
 @app.get("/api/exchanges/{exchange_id}", dependencies=[Depends(require_dashboard)])
 async def api_exchange_detail(exchange_id: str):
-    ex = next((e for e in exchanges if e["id"] == exchange_id), None)
+    ex = await store.get_exchange(exchange_id)
     if not ex:
         raise HTTPException(status_code=404, detail="Exchange not found")
     return ex
@@ -1200,7 +1146,7 @@ async def api_exchange_detail(exchange_id: str):
 
 @app.delete("/api/exchanges", dependencies=[Depends(require_dashboard)])
 async def api_clear_exchanges():
-    exchanges.clear()
+    await store.clear_exchanges()
     return {"ok": True}
 
 
@@ -1210,7 +1156,7 @@ async def api_clear_exchanges():
 async def api_ags_lineitems(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = authorize_launch(request, launch_id, privileged_only=True)
+    launch = await authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitems_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"))
@@ -1240,7 +1186,7 @@ async def api_ags_lineitems(request: Request):
     return {
         "lineitems": r.json(),
         "launch_id": launch_id,
-        "exchanges": get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(ex_ids),
     }
 
 
@@ -1248,7 +1194,7 @@ async def api_ags_lineitems(request: Request):
 async def api_ags_create_lineitem(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = authorize_launch(request, launch_id, privileged_only=True)
+    launch = await authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitems_url = ags_claim.get("lineitems")
@@ -1287,14 +1233,14 @@ async def api_ags_create_lineitem(request: Request):
         raise HTTPException(status_code=r.status_code, detail=r.text)
 
     ex_ids = [i for i in [token_ex_id, service_ex_id] if i]
-    return {**r.json(), "exchanges": get_exchanges_by_ids(ex_ids)}
+    return {**r.json(), "exchanges": await get_exchanges_by_ids(ex_ids)}
 
 
 @app.post("/api/ags/scores")
 async def api_ags_scores(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = authorize_launch(request, launch_id)
+    launch = await authorize_launch(request, launch_id)
     ags_claim = launch.get("payload", {}).get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     learner = request.state.via_token and not launch_is_privileged(launch)
     # A learner may only score the exact line item of their own launch
@@ -1345,7 +1291,7 @@ async def api_ags_scores(request: Request):
         "ok": True,
         "status": r.status_code,
         "score_sent": score_payload,
-        "exchanges": get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(ex_ids),
     }
 
 
@@ -1353,7 +1299,7 @@ async def api_ags_scores(request: Request):
 async def api_ags_results(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = authorize_launch(request, launch_id, privileged_only=True)
+    launch = await authorize_launch(request, launch_id, privileged_only=True)
     ags_claim = launch.get("payload", {}).get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitem_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"), "lineitem")
 
@@ -1382,7 +1328,7 @@ async def api_ags_results(request: Request):
     ex_ids = [i for i in [token_ex_id, service_ex_id] if i]
     return {
         "results": r.json(),
-        "exchanges": get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(ex_ids),
     }
 
 
@@ -1419,7 +1365,7 @@ async def api_nrps_roster_csv(request: Request):
         raise HTTPException(status_code=413, detail="CSV too large")
     form = await request.form(max_part_size=ROSTER_CSV_MAX_BYTES * 3)
     launch_id, token, content = (str(form.get(k) or "") for k in ("launch_id", "launch_token", "csv"))
-    launch = authorize_launch(request, launch_id, privileged_only=True, token=token)
+    launch = await authorize_launch(request, launch_id, privileged_only=True, token=token)
     if len(content.encode("utf-8")) > ROSTER_CSV_MAX_BYTES:
         raise HTTPException(status_code=413, detail="CSV too large")
     body = "\ufeff" + neutralize_csv_formulas(content.lstrip("\ufeff"))
@@ -1438,7 +1384,7 @@ async def api_nrps_roster_csv(request: Request):
 async def api_nrps_memberships(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = authorize_launch(request, launch_id, privileged_only=True)
+    launch = await authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     nrps_claim = payload.get("https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice", {})
     memberships_url = nrps_claim.get("context_memberships_url")
@@ -1492,7 +1438,7 @@ async def api_nrps_memberships(request: Request):
     return {
         "members": members,
         "count": len(members),
-        "exchanges": get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(ex_ids),
     }
 
 
@@ -1500,7 +1446,7 @@ async def api_nrps_memberships(request: Request):
 async def api_deep_link_response(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
-    launch = authorize_launch(request, launch_id, privileged_only=True)
+    launch = await authorize_launch(request, launch_id, privileged_only=True)
     payload = launch.get("payload", {})
     dl_settings = payload.get(
         "https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings", {}
@@ -1564,21 +1510,19 @@ async def api_deep_link_response(request: Request):
         "duration_ms": 0,
         "error": None,
     }
-    exchanges.insert(0, dl_exchange)
-    if len(exchanges) > MAX_EXCHANGES:
-        exchanges.pop()
+    await store.add_exchange(dl_exchange)
 
     return {
         "jwt": signed_token,
         "deep_link_return_url": return_url,
         "claims_sent": claims,
-        "exchanges": get_exchanges_by_ids([dl_ex_id]),
+        "exchanges": await get_exchanges_by_ids([dl_ex_id]),
     }
 
 
 @app.get("/api/ags/scopes/{launch_id}")
 async def api_ags_scopes(request: Request, launch_id: str):
-    launch = authorize_launch(request, launch_id)
+    launch = await authorize_launch(request, launch_id)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     return {

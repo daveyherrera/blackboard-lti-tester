@@ -1,5 +1,5 @@
 """POST /api/nrps/roster.csv: token auth via form field, attachment headers, size limit, formula escaping."""
-import hashlib, sys, time
+import asyncio, hashlib, sys, time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -23,7 +23,8 @@ def _launch(roles=(ROLE,), expires=None):
 
 
 def _post(csv_text="a,b\r\n", token=TOKEN, launch_id="L1", launch=None):
-    s.launches[:] = [launch or _launch()]
+    asyncio.run(s.store.clear_launches())
+    asyncio.run(s.store.add_launch(launch or _launch()))
     c = TestClient(s.app)
     data = {"launch_id": launch_id, "csv": csv_text}
     if token is not None:
