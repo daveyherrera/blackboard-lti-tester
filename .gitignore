@@ -11,3 +11,7 @@ __pycache__/
 .claude/worktrees/
 .claude/launch.json
 spec-cache/
+
+# Lambda staging and SAM output
+.lambda-src/
+.aws-sam/

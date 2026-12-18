@@ -1,0 +1,255 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  BB LTI Tester, shared hosted build (LTI 1.3 only). CloudFront -> Lambda Function URL -> FastAPI (Mangum),
+  one DynamoDB table. Stack bb-lti-tester-<env>. Deploy with aws/serverless.sh.
+
+Parameters:
+  Env:
+    Type: String
+    AllowedValues: [test, prod]
+  CognitoIssuer:
+    Type: String
+    Description: Issuer URL of the admin user pool, https://cognito-idp.us-east-1.amazonaws.com/<pool id>.
+    AllowedPattern: '^https://cognito-idp\.[a-z0-9-]+\.amazonaws\.com/[A-Za-z0-9_-]+$'
+  CognitoClientId:
+    Type: String
+    Description: App client id of the admin site in that pool.
+    MinLength: 10
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Value CloudFront sends as X-Origin-Verify. The app refuses any request without it.
+  HostedZoneId:
+    Type: String
+    Default: Z096470214IKSPX7E7OZT
+    Description: Route 53 zone of partners.blackboard.com.
+  AlarmTopicArn:
+    Type: String
+    Default: ''
+    Description: Optional SNS topic for the Errors alarm. Empty means no alarm.
+
+Mappings:
+  EnvConfig:
+    test:
+      Host: lti-test.partners.blackboard.com
+      AdminOrigin: https://admin-test.partners.blackboard.com
+    prod:
+      Host: lti.partners.blackboard.com
+      AdminOrigin: https://admin.partners.blackboard.com
+
+Conditions:
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+
+Resources:
+  # -- data --
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain          # tenant data and tenant keys survive a stack delete; no fixed name, so a redeploy never collides
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+      - {AttributeName: pk, AttributeType: S}
+      - {AttributeName: sk, AttributeType: S}
+      - {AttributeName: gsi1pk, AttributeType: S}
+      - {AttributeName: gsi1sk, AttributeType: S}
+      KeySchema:
+      - {AttributeName: pk, KeyType: HASH}
+      - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+      - IndexName: gsi1
+        KeySchema:
+        - {AttributeName: gsi1pk, KeyType: HASH}
+        - {AttributeName: gsi1sk, KeyType: RANGE}
+        Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      DeletionProtectionEnabled: true
+
+  # -- app --
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}'
+      RetentionInDays: 14
+
+  Function:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      # aws/serverless.sh stages only the app files here (no tests, keys, settings, .env, docs, mockups, ...)
+      CodeUri: .lambda-src/
+      Handler: lambda_handler.handler
+      MemorySize: 512
+      Timeout: 29
+      ReservedConcurrentExecutions: 10
+      LoggingConfig:
+        LogGroup: !Ref LogGroup
+      Environment:
+        Variables:
+          LTI_MODE: hosted
+          LTI_STORE: dynamo
+          LTI_TABLE: !Ref Table
+          LTI_PUBLIC_BASE_URL: !Sub
+          - 'https://${Host}'
+          - Host: !FindInMap [EnvConfig, !Ref Env, Host]
+          LTI_ADMIN_ORIGINS: !FindInMap [EnvConfig, !Ref Env, AdminOrigin]
+          COGNITO_ISSUER: !Ref CognitoIssuer
+          COGNITO_CLIENT_ID: !Ref CognitoClientId
+          ORIGIN_VERIFY_SECRET: !Ref OriginVerifySecret
+      Policies:
+      - Statement:
+        - Sid: TableAccess
+          Effect: Allow
+          Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem,
+                   dynamodb:Query, dynamodb:BatchWriteItem]
+          Resource:
+          - !GetAtt Table.Arn
+          - !Sub '${Table.Arn}/index/gsi1'
+      FunctionUrlConfig:
+        AuthType: NONE
+
+  # Function URLs need both actions since Oct 2025; SAM adds only InvokeFunctionUrl.
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-errors'
+      AlarmDescription: More than 5 Lambda errors in 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+      - {Name: FunctionName, Value: !Ref Function}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+
+  # -- edge --
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
+      ValidationMethod: DNS
+      DomainValidationOptions:
+      - DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
+        HostedZoneId: !Ref HostedZoneId
+
+  # Forward only what the app reads. Host is deliberately absent (the Function URL needs its own), and
+  # CloudFront-Viewer-Address is what lambda_handler.py trusts for the caller's address.
+  OriginRequestPolicy:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub '${AWS::StackName}-origin'
+        HeadersConfig:
+          HeaderBehavior: whitelist
+          Headers: [Authorization, Content-Type, Origin, X-Launch-Token, Accept, Accept-Language, User-Agent,
+                    Referer, Access-Control-Request-Method, Access-Control-Request-Headers,
+                    CloudFront-Viewer-Address]
+        CookiesConfig: {CookieBehavior: none}
+        QueryStringsConfig: {QueryStringBehavior: all}
+
+  # No X-Frame-Options: Blackboard LMS frames the tool. static/*.html use inline scripts, inline handlers and
+  # inline styles today, so script-src/style-src need 'unsafe-inline' until those move to files.
+  ResponseHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-security'
+        SecurityHeadersConfig:
+          StrictTransportSecurity: {AccessControlMaxAgeSec: 31536000, Override: true}
+          ContentTypeOptions: {Override: true}
+          ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: true}
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors https:"
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${AWS::StackName} hosted LTI tester'
+        Enabled: true
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Aliases: [!FindInMap [EnvConfig, !Ref Env, Host]]
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+        - Id: lambda
+          DomainName: !Select [2, !Split ['/', !GetAtt FunctionUrl.FunctionUrl]]
+          CustomOriginConfig:
+            OriginProtocolPolicy: https-only
+            OriginSSLProtocols: [TLSv1.2]
+            OriginReadTimeout: 30
+          OriginCustomHeaders:
+          - {HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginVerifySecret}
+        DefaultCacheBehavior:
+          TargetOriginId: lambda
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad     # Managed-CachingDisabled
+          OriginRequestPolicyId: !Ref OriginRequestPolicy
+          ResponseHeadersPolicyId: !Ref ResponseHeadersPolicy
+        CacheBehaviors:
+        - PathPattern: /static/*
+          TargetOriginId: lambda
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6     # Managed-CachingOptimized
+          ResponseHeadersPolicyId: !Ref ResponseHeadersPolicy
+
+  DnsA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !FindInMap [EnvConfig, !Ref Env, Host]
+      Type: A
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+  DnsAaaa:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !FindInMap [EnvConfig, !Ref Env, Host]
+      Type: AAAA
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+
+Outputs:
+  DistributionDomain:
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Value: !Ref Distribution
+  Url:
+    Value: !Sub
+    - 'https://${Host}'
+    - Host: !FindInMap [EnvConfig, !Ref Env, Host]
+  TableName:
+    Value: !Ref Table
+  FunctionName:
+    Value: !Ref Function
