@@ -10,6 +10,10 @@ All methods are async so a remote implementation can await I/O. Each method is o
 operation (pop_state, rate_hit, nonce_add_if_absent in particular), which a DynamoDB item
 update or conditional write can reproduce. A tenant key can later be added as a leading
 argument or by wrapping a store per tenant; nothing here depends on there being only one.
+
+Tenants: launches, exchanges, tokens and OIDC states are all scoped to a tenant id (the first
+argument). A tenant record is {id, owner, label, client_id, deployment_id, issuers, ..., created_at}.
+The built-in `local` tenant of local mode is not stored here; it is built from settings.json.
 """
 import json
 import os
@@ -34,54 +38,87 @@ class Store(ABC):
     @abstractmethod
     async def save_config(self, data: dict) -> None: ...
 
-    # ── OIDC state (single use, TTL) ──
+    # ── tenants ──
     @abstractmethod
-    async def put_state(self, state: str, data: dict, ttl: float = STATE_TTL) -> None: ...
+    async def put_tenant(self, tenant: dict) -> None: ...
 
     @abstractmethod
-    async def pop_state(self, state: str) -> Optional[dict]:
-        """Atomic get-and-delete. None when unknown, already used, or expired."""
+    async def get_tenant(self, tenant_id: str) -> Optional[dict]: ...
+
+    @abstractmethod
+    async def list_tenants(self, owner: str) -> list[dict]:
+        """The tenants of one owner, oldest first."""
+
+    @abstractmethod
+    async def delete_tenant(self, tenant_id: str) -> None:
+        """Remove the tenant and all of its launches, exchanges, tokens, pending states and signing key."""
+
+    @abstractmethod
+    async def put_tenant_key(self, tenant_id: str, private_pem: str) -> None:
+        """The tenant's own RSA signing key (PEM). Never returned by any API."""
+
+    @abstractmethod
+    async def get_tenant_key(self, tenant_id: str) -> Optional[str]: ...
+
+    # ── OIDC state (single use, TTL, bound to a tenant) ──
+    @abstractmethod
+    async def put_state(self, tenant_id: str, state: str, data: dict, ttl: float = STATE_TTL) -> None: ...
+
+    @abstractmethod
+    async def pop_state(self, tenant_id: str, state: str) -> Optional[dict]:
+        """Atomic get-and-delete. None when unknown, already used, expired, or created for another tenant
+        (a state of another tenant is left untouched)."""
 
     @abstractmethod
     async def count_states(self) -> int: ...
 
-    # ── launches (newest first, capped) ──
+    # ── launches (newest first, capped per tenant) ──
     @abstractmethod
-    async def add_launch(self, launch: dict) -> None: ...
+    async def add_launch(self, tenant_id: str, launch: dict) -> None:
+        """Stores the launch with launch["tenant_id"] set."""
 
     @abstractmethod
-    async def get_launch(self, launch_id: str) -> Optional[dict]: ...
+    async def get_launch(self, launch_id: str, tenant_id: Optional[str] = None) -> Optional[dict]:
+        """By id. With `tenant_id`, only a launch of that tenant. Launch-token routes call it without
+        and take the tenant from the record."""
 
     @abstractmethod
-    async def list_launches(self) -> list[dict]: ...
+    async def list_launches(self, tenant_id: str) -> list[dict]: ...
+
+    @abstractmethod
+    async def count_launches(self, tenant_id: str) -> int: ...
 
     @abstractmethod
     async def update_launch(self, launch_id: str, fields: dict) -> Optional[dict]:
         """Merge `fields` into a stored launch. Returns the updated launch, None if missing."""
 
     @abstractmethod
-    async def clear_launches(self) -> None: ...
+    async def clear_launches(self, tenant_id: str) -> None: ...
 
-    # ── HTTP exchange log (newest first, capped) ──
+    # ── HTTP exchange log (newest first, capped per tenant) ──
     @abstractmethod
-    async def add_exchange(self, exchange: dict) -> None: ...
-
-    @abstractmethod
-    async def get_exchange(self, exchange_id: str) -> Optional[dict]: ...
+    async def add_exchange(self, tenant_id: str, exchange: dict) -> None:
+        """Stores the exchange with exchange["tenant_id"] set."""
 
     @abstractmethod
-    async def list_exchanges(self) -> list[dict]: ...
+    async def get_exchange(self, tenant_id: str, exchange_id: str) -> Optional[dict]: ...
 
     @abstractmethod
-    async def clear_exchanges(self) -> None: ...
+    async def list_exchanges(self, tenant_id: str) -> list[dict]: ...
 
-    # ── AGS access tokens ──
     @abstractmethod
-    async def get_token(self, scope_key: str) -> Optional[dict]:
+    async def count_exchanges(self, tenant_id: str) -> int: ...
+
+    @abstractmethod
+    async def clear_exchanges(self, tenant_id: str) -> None: ...
+
+    # ── AGS access tokens (per tenant and scope) ──
+    @abstractmethod
+    async def get_token(self, tenant_id: str, scope_key: str) -> Optional[dict]:
         """{access_token, expires_at} or None."""
 
     @abstractmethod
-    async def put_token(self, scope_key: str, token: dict) -> None: ...
+    async def put_token(self, tenant_id: str, scope_key: str, token: dict) -> None: ...
 
     # ── rate limiting and replay protection ──
     @abstractmethod
@@ -102,10 +139,12 @@ class LocalStore(Store):
 
     def __init__(self, settings_file: Path | str = "settings.json"):
         self.settings_file = Path(settings_file)
-        self._states: dict[str, tuple[float, dict]] = {}   # state -> (expires_at, data)
-        self._launches: list[dict] = []
-        self._exchanges: list[dict] = []
-        self._tokens: dict[str, dict] = {}
+        self._tenants: dict[str, dict] = {}
+        self._tenant_keys: dict[str, str] = {}
+        self._states: dict[tuple, tuple[float, dict]] = {}   # (tenant, state) -> (expires_at, data)
+        self._launches: dict[str, list[dict]] = {}           # tenant -> newest first
+        self._exchanges: dict[str, list[dict]] = {}
+        self._tokens: dict[tuple, dict] = {}                 # (tenant, scope) -> token
         self._hits: dict[str, list] = {}                    # key -> recent hit times
         self._rate_window: dict[str, float] = {}
         self._nonces: dict[str, float] = {}                 # key -> expires_at
@@ -127,13 +166,40 @@ class LocalStore(Store):
         self.settings_file.write_text(json.dumps(data, indent=2))
         os.chmod(self.settings_file, 0o600)
 
-    async def put_state(self, state, data, ttl=STATE_TTL):
-        self._states[state] = (time.time() + ttl, data)
+    async def put_tenant(self, tenant):
+        self._tenants[tenant["id"]] = dict(tenant)
+
+    async def get_tenant(self, tenant_id):
+        t = self._tenants.get(tenant_id)
+        return dict(t) if t else None
+
+    async def list_tenants(self, owner):
+        return sorted((dict(t) for t in self._tenants.values() if t.get("owner") == owner),
+                      key=lambda t: t.get("created_at", 0))
+
+    async def delete_tenant(self, tenant_id):
+        self._tenants.pop(tenant_id, None)
+        self._tenant_keys.pop(tenant_id, None)
+        self._launches.pop(tenant_id, None)
+        self._exchanges.pop(tenant_id, None)
+        for k in [k for k in self._tokens if k[0] == tenant_id]:
+            self._tokens.pop(k, None)
+        for k in [k for k in self._states if k[0] == tenant_id]:
+            self._states.pop(k, None)
+
+    async def put_tenant_key(self, tenant_id, private_pem):
+        self._tenant_keys[tenant_id] = private_pem
+
+    async def get_tenant_key(self, tenant_id):
+        return self._tenant_keys.get(tenant_id)
+
+    async def put_state(self, tenant_id, state, data, ttl=STATE_TTL):
+        self._states[(tenant_id, state)] = (time.time() + ttl, data)
         while len(self._states) > MAX_PENDING_STATES:
             self._states.pop(next(iter(self._states)), None)  # drop the oldest
 
-    async def pop_state(self, state):
-        item = self._states.pop(state, None)
+    async def pop_state(self, tenant_id, state):
+        item = self._states.pop((tenant_id, state), None)
         if item is None or time.time() > item[0]:
             return None
         return item[1]
@@ -141,16 +207,26 @@ class LocalStore(Store):
     async def count_states(self):
         return len(self._states)
 
-    async def add_launch(self, launch):
-        self._launches.insert(0, launch)
-        if len(self._launches) > MAX_LAUNCHES:
-            self._launches.pop()
+    async def add_launch(self, tenant_id, launch):
+        launch["tenant_id"] = tenant_id
+        items = self._launches.setdefault(tenant_id, [])
+        items.insert(0, launch)
+        if len(items) > MAX_LAUNCHES:
+            items.pop()
 
-    async def get_launch(self, launch_id):
-        return next((l for l in self._launches if l["id"] == launch_id), None)
+    async def get_launch(self, launch_id, tenant_id=None):
+        pools = self._launches.values() if tenant_id is None else [self._launches.get(tenant_id, [])]
+        for items in pools:
+            for l in items:
+                if l["id"] == launch_id:
+                    return l
+        return None
 
-    async def list_launches(self):
-        return list(self._launches)
+    async def list_launches(self, tenant_id):
+        return list(self._launches.get(tenant_id, []))
+
+    async def count_launches(self, tenant_id):
+        return len(self._launches.get(tenant_id, []))
 
     async def update_launch(self, launch_id, fields):
         launch = await self.get_launch(launch_id)
@@ -158,28 +234,33 @@ class LocalStore(Store):
             launch.update(fields)
         return launch
 
-    async def clear_launches(self):
-        self._launches.clear()
+    async def clear_launches(self, tenant_id):
+        self._launches.pop(tenant_id, None)
 
-    async def add_exchange(self, exchange):
-        self._exchanges.insert(0, exchange)
-        if len(self._exchanges) > MAX_EXCHANGES:
-            self._exchanges.pop()
+    async def add_exchange(self, tenant_id, exchange):
+        exchange["tenant_id"] = tenant_id
+        items = self._exchanges.setdefault(tenant_id, [])
+        items.insert(0, exchange)
+        if len(items) > MAX_EXCHANGES:
+            items.pop()
 
-    async def get_exchange(self, exchange_id):
-        return next((e for e in self._exchanges if e["id"] == exchange_id), None)
+    async def get_exchange(self, tenant_id, exchange_id):
+        return next((e for e in self._exchanges.get(tenant_id, []) if e["id"] == exchange_id), None)
 
-    async def list_exchanges(self):
-        return list(self._exchanges)
+    async def list_exchanges(self, tenant_id):
+        return list(self._exchanges.get(tenant_id, []))
 
-    async def clear_exchanges(self):
-        self._exchanges.clear()
+    async def count_exchanges(self, tenant_id):
+        return len(self._exchanges.get(tenant_id, []))
 
-    async def get_token(self, scope_key):
-        return self._tokens.get(scope_key)
+    async def clear_exchanges(self, tenant_id):
+        self._exchanges.pop(tenant_id, None)
 
-    async def put_token(self, scope_key, token):
-        self._tokens[scope_key] = token
+    async def get_token(self, tenant_id, scope_key):
+        return self._tokens.get((tenant_id, scope_key))
+
+    async def put_token(self, tenant_id, scope_key, token):
+        self._tokens[(tenant_id, scope_key)] = token
 
     async def rate_hit(self, key, limit, window):
         now = time.time()
@@ -220,4 +301,7 @@ def make_store() -> Store:
     kind = os.environ.get("LTI_STORE", "local").strip().lower() or "local"
     if kind == "local":
         return LocalStore()
-    raise RuntimeError(f"Unknown LTI_STORE value {kind!r}; supported: local")
+    if kind == "dynamo":
+        from store_dynamo import DynamoStore   # boto3 is only needed (and present) on Lambda
+        return DynamoStore()
+    raise RuntimeError(f"Unknown LTI_STORE value {kind!r}; supported: local, dynamo")

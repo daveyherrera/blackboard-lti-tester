@@ -1397,7 +1397,7 @@ function renderDlFields() {
   if (!el) return;
   var html = '';
   if (dlContentType === 'ltiResourceLink') {
-    var toolUrl = BACKEND_URL + '/oidc-login';
+    var toolUrl = (launchData && launchData.tenant_launch_url) || (BACKEND_URL + '/oidc-login');
     html += '<div class="form-row"><label>Title</label><input type="text" id="dl-title" placeholder="My LTI Resource"></div>';
     html += '<div class="form-row"><label>Description (optional)</label><input type="text" id="dl-desc" placeholder=""></div>';
     html += '<div class="form-row">';

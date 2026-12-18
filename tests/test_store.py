@@ -14,15 +14,15 @@ def run(c):
 
 def test_pop_state_is_single_use(tmp_path):
     s = st.LocalStore(tmp_path / "s.json")
-    run(s.put_state("a", {"nonce": "n"}))
-    assert run(s.pop_state("a")) == {"nonce": "n"}
-    assert run(s.pop_state("a")) is None
+    run(s.put_state("t", "a", {"nonce": "n"}))
+    assert run(s.pop_state("t", "a")) == {"nonce": "n"}
+    assert run(s.pop_state("t", "a")) is None
 
 
 def test_pop_state_respects_ttl(tmp_path):
     s = st.LocalStore(tmp_path / "s.json")
-    run(s.put_state("a", {"x": 1}, ttl=-1))
-    assert run(s.pop_state("a")) is None
+    run(s.put_state("t", "a", {"x": 1}, ttl=-1))
+    assert run(s.pop_state("t", "a")) is None
     assert run(s.count_states()) == 0
 
 
@@ -57,34 +57,34 @@ def test_nonce_expires(tmp_path):
 def test_exchanges_newest_first_and_capped(tmp_path):
     s = st.LocalStore(tmp_path / "s.json")
     for i in range(st.MAX_EXCHANGES + 5):
-        run(s.add_exchange({"id": str(i)}))
-    ex = run(s.list_exchanges())
+        run(s.add_exchange("t", {"id": str(i)}))
+    ex = run(s.list_exchanges("t"))
     assert len(ex) == st.MAX_EXCHANGES
     assert ex[0]["id"] == str(st.MAX_EXCHANGES + 4)
-    assert run(s.get_exchange(ex[0]["id"])) is ex[0]
-    assert run(s.get_exchange("0")) is None  # oldest fell off
-    run(s.clear_exchanges())
-    assert run(s.list_exchanges()) == []
+    assert run(s.get_exchange("t", ex[0]["id"])) is ex[0]
+    assert run(s.get_exchange("t", "0")) is None  # oldest fell off
+    run(s.clear_exchanges("t"))
+    assert run(s.list_exchanges("t")) == []
 
 
 def test_launches_order_cap_update(tmp_path):
     s = st.LocalStore(tmp_path / "s.json")
     for i in range(st.MAX_LAUNCHES + 2):
-        run(s.add_launch({"id": str(i)}))
-    ls = run(s.list_launches())
+        run(s.add_launch("t", {"id": str(i)}))
+    ls = run(s.list_launches("t"))
     assert len(ls) == st.MAX_LAUNCHES and ls[0]["id"] == str(st.MAX_LAUNCHES + 1)
     assert run(s.update_launch("5", {"valid": False}))["valid"] is False
     assert run(s.get_launch("5"))["valid"] is False
     assert run(s.update_launch("nope", {})) is None
-    run(s.clear_launches())
-    assert run(s.list_launches()) == []
+    run(s.clear_launches("t"))
+    assert run(s.list_launches("t")) == []
 
 
 def test_tokens_round_trip(tmp_path):
     s = st.LocalStore(tmp_path / "s.json")
-    assert run(s.get_token("a b")) is None
-    run(s.put_token("a b", {"access_token": "t", "expires_at": 1}))
-    assert run(s.get_token("a b"))["access_token"] == "t"
+    assert run(s.get_token("t", "a b")) is None
+    run(s.put_token("t", "a b", {"access_token": "t", "expires_at": 1}))
+    assert run(s.get_token("t", "a b"))["access_token"] == "t"
 
 
 def test_config_round_trip_temp_file(tmp_path):

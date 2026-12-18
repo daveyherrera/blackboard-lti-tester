@@ -2,6 +2,7 @@
 BB LTI 1.3 Tester — FastAPI backend
 """
 from __future__ import annotations
+from collections import OrderedDict
 import asyncio, csv, datetime, io, ipaddress, json, os, re, secrets, socket, time, uuid
 from pathlib import Path
 from typing import Optional
@@ -10,7 +11,7 @@ import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
-from fastapi import Depends, FastAPI, Request, Form, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Request, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +21,7 @@ from jwt.exceptions import PyJWTError, InvalidSignatureError, DecodeError
 import base64, hashlib, hmac
 from urllib.parse import quote, parse_qsl, urlsplit, urlunsplit, urlencode
 
+import auth
 from store import STATE_TTL, Store, make_store
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -42,6 +44,34 @@ _LOCAL_HOST_RE = re.compile(r"^(localhost|127\.0\.0\.1):\d{1,5}$")
 GITHUB_PAGES_URL = "https://daveyherrera.github.io/blackboard-lti-tester"
 _ngrok_domain = os.environ.get("NGROK_DOMAIN", "").strip()
 PUBLIC_BACKEND_URL = f"https://{_ngrok_domain}" if _ngrok_domain else "http://localhost:8080"
+
+# ── Mode ──────────────────────────────────────────────────────────────────────
+# local  (default): one built-in tenant "local" whose settings live in settings.json; the dashboard
+#                   on this machine manages it. LTI 1.1, ngrok and the endpoint check are available.
+# hosted: many owners share one deployment; every tenant has its own /t/<id>/... URLs, and callers
+#         of management routes sign in with a Cognito ID token (auth.py). No loopback exemption.
+MODE = (os.environ.get("LTI_MODE", "local").strip().lower() or "local")
+if MODE not in ("local", "hosted"):
+    raise RuntimeError(f"Unknown LTI_MODE value {MODE!r}; supported: local, hosted")
+HOSTED = MODE == "hosted"
+if HOSTED:
+    PUBLIC_BACKEND_URL = os.environ.get("LTI_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not PUBLIC_BACKEND_URL.startswith("https://"):
+        raise RuntimeError("LTI_MODE=hosted needs LTI_PUBLIC_BASE_URL set to the public https base URL "
+                           "(for example https://lti.partners.blackboard.com)")
+    # Browsers call the management API from the admin site, not from localhost
+    ALLOWED_ORIGINS = [o.strip() for o in os.environ.get(
+        "LTI_ADMIN_ORIGINS",
+        "https://admin.partners.blackboard.com,https://admin-test.partners.blackboard.com").split(",") if o.strip()]
+
+LOCAL_TENANT_ID = "local"
+MAX_TENANTS_PER_OWNER = 5
+ALLOWED_ISSUERS = ("https://developer.blackboard.com", "https://blackboard.com")
+DEFAULT_ISSUERS = ["https://developer.blackboard.com", "https://blackboard.com"]
+TENANT_LABEL_MAX = 80
+_TENANT_ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9._\-]{8,128}")
+_DEPLOYMENT_ID_RE = re.compile(r"[A-Za-z0-9._:\-]{1,128}")
 
 DEFAULT_CONFIG = {
     "client_id": "",
@@ -146,6 +176,7 @@ async def logged_request(
     method: str,
     url: str,
     *,
+    tenant_id: str,
     headers: dict | None = None,
     json_body: object = None,
     form_data: dict | None = None,
@@ -225,15 +256,15 @@ async def logged_request(
         exchange["ok"] = False
         exchange["duration_ms"] = duration_ms
         exchange["error"] = str(e)
-        await store.add_exchange(exchange)
+        await store.add_exchange(tenant_id, exchange)
         raise
 
-    await store.add_exchange(exchange)
+    await store.add_exchange(tenant_id, exchange)
     return r, exchange_id
 
 
-async def get_exchanges_by_ids(ids: list[str]) -> list[dict]:
-    id_to_ex = {ex["id"]: ex for ex in await store.list_exchanges()}
+async def get_exchanges_by_ids(tenant_id: str, ids: list[str]) -> list[dict]:
+    id_to_ex = {ex["id"]: ex for ex in await store.list_exchanges(tenant_id)}
     return [id_to_ex[i] for i in ids if i in id_to_ex]
 
 # ── Startup helpers ───────────────────────────────────────────────────────────
@@ -292,6 +323,61 @@ def public_key_to_jwks(pub_pem: bytes) -> dict:
         ]
     }
 
+def _b64u_int(n: int) -> str:
+    return base64.urlsafe_b64encode(n.to_bytes((n.bit_length() + 7) // 8, "big")).rstrip(b"=").decode()
+
+
+def jwk_thumbprint(n: str, e: str) -> str:
+    """RFC 7638 thumbprint of an RSA public key, used as the kid of a tenant's key."""
+    canonical = json.dumps({"e": e, "kty": "RSA", "n": n}, separators=(",", ":"), sort_keys=True)
+    return base64.urlsafe_b64encode(hashlib.sha256(canonical.encode()).digest()).rstrip(b"=").decode()
+
+
+def generate_tenant_key_pem() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048, backend=default_backend())
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()
+
+
+_tenant_pem_cache: "OrderedDict[str, tuple[str, str]]" = OrderedDict()   # tenant id -> (private pem, kid)
+TENANT_KEY_CACHE_SIZE = 64
+
+
+async def tenant_signing_key(tenant: dict) -> tuple[str, str]:
+    """(private_pem, kid) used for everything signed on behalf of this tenant.
+    `local` keeps the keys/ files and its original kid; every other tenant has its own key in the store."""
+    tid = tenant["id"]
+    if tid == LOCAL_TENANT_ID:
+        if HOSTED:
+            raise HTTPException(status_code=404, detail="Not found")
+        return (KEYS_DIR / "private.pem").read_text(), "lti-tester-key-1"
+    hit = _tenant_pem_cache.get(tid)
+    if hit:
+        _tenant_pem_cache.move_to_end(tid)
+        return hit
+    pem = await store.get_tenant_key(tid)
+    if not pem:
+        raise HTTPException(status_code=500, detail="Tenant signing key missing")
+    pub = serialization.load_pem_private_key(pem.encode(), None).public_key().public_numbers()
+    kid = jwk_thumbprint(_b64u_int(pub.n), _b64u_int(pub.e))
+    _tenant_pem_cache[tid] = (pem, kid)
+    while len(_tenant_pem_cache) > TENANT_KEY_CACHE_SIZE:
+        _tenant_pem_cache.popitem(last=False)
+    return pem, kid
+
+
+async def sign_for_tenant(tenant: dict, claims: dict) -> str:
+    pem, kid = await tenant_signing_key(tenant)
+    return jwt.encode(claims, pem, algorithm="RS256", headers={"kid": kid})
+
+
+async def tenant_jwks(tenant: dict) -> dict:
+    pem, kid = await tenant_signing_key(tenant)
+    pub = serialization.load_pem_private_key(pem.encode(), None).public_key()
+    doc = public_key_to_jwks(pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    doc["keys"][0]["kid"] = kid
+    return doc
+
 # ── ngrok ────────────────────────────────────────────────────────────────────
 
 async def get_ngrok_url() -> Optional[str]:
@@ -311,7 +397,7 @@ async def get_ngrok_url() -> Optional[str]:
 
 # ── JWKS fetch ───────────────────────────────────────────────────────────────
 
-async def fetch_jwks(force: bool = False) -> Optional[list]:
+async def fetch_jwks(force: bool = False, url: str | None = None) -> Optional[list]:
     now = time.time()
     if (
         not force
@@ -324,7 +410,7 @@ async def fetch_jwks(force: bool = False) -> Optional[list]:
         if jwks_cache["keys"] and (now - jwks_cache["last_forced"]) < JWKS_FORCE_MIN_INTERVAL:
             return jwks_cache["keys"]
         jwks_cache["last_forced"] = now
-    jwks_url = config.get("jwks_url")
+    jwks_url = url or config.get("jwks_url")
     if not jwks_url:
         return None
     try:
@@ -341,6 +427,7 @@ async def fetch_jwks(force: bool = False) -> Optional[list]:
 # ── LTI Service token ─────────────────────────────────────────────────────────
 
 async def get_service_token(
+    tenant: dict,
     scopes: list[str],
     launch_id: str | None = None,
 ) -> tuple[str, str | None]:
@@ -349,15 +436,14 @@ async def get_service_token(
     Returns (access_token, exchange_id_or_None_if_cached).
     """
     scope_str = " ".join(sorted(scopes))
-    cached = await store.get_token(scope_str)
+    # keyed by client id as well, so editing a tenant's Application Key never reuses the old key's token
+    cache_key = f'{tenant.get("client_id", "")} {scope_str}'
+    cached = await store.get_token(tenant["id"], cache_key)
     if cached and time.time() < cached["expires_at"] - 30:
         return cached["access_token"], None  # served from cache
 
-    client_id = config.get("client_id", "")
-    token_url = config.get(
-        "token_url",
-        "https://developer.blackboard.com/api/v1/gateway/oauth2/jwttoken",
-    )
+    client_id = tenant.get("client_id", "")
+    token_url = tenant.get("token_url") or DEFAULT_CONFIG["token_url"]
     now = int(time.time())
 
     assertion_claims = {
@@ -368,11 +454,7 @@ async def get_service_token(
         "exp": now + 300,
         "jti": secrets.token_urlsafe(16),
     }
-    priv_pem = (KEYS_DIR / "private.pem").read_text()
-    assertion = jwt.encode(
-        assertion_claims, priv_pem, algorithm="RS256",
-        headers={"kid": "lti-tester-key-1"},
-    )
+    assertion = await sign_for_tenant(tenant, assertion_claims)
 
     r, ex_id = await logged_request(
         "POST",
@@ -385,12 +467,13 @@ async def get_service_token(
             "scope": scope_str,
         },
         operation="token_request",
+        tenant_id=tenant["id"],
         launch_id=launch_id,
         timeout=20.0,
     )
     r.raise_for_status()
     data = r.json()
-    await store.put_token(scope_str, {
+    await store.put_token(tenant["id"], cache_key, {
         "access_token": data["access_token"],
         "expires_at": time.time() + data.get("expires_in", 3600),
     })
@@ -419,8 +502,93 @@ def public_launch(launch: dict) -> dict:
     return {k: v for k, v in launch.items() if k not in ("token_hash", "token_expires_at")}
 
 
+# ── Tenants ───────────────────────────────────────────────────────────────────
+
+def new_launch_id() -> str:
+    # 12 hex chars: launch ids are looked up across tenants by the token routes, so keep collisions remote
+    return secrets.token_hex(6)
+
+
+def local_tenant() -> dict:
+    """The built-in tenant of local mode: today's settings.json, unchanged."""
+    cfg = {**DEFAULT_CONFIG, **config}
+    return {
+        "id": LOCAL_TENANT_ID, "owner": LOCAL_TENANT_ID, "label": "Local (settings.json)", "builtin": True,
+        "client_id": cfg["client_id"], "deployment_id": cfg["deployment_id"],
+        "issuers": [cfg["issuer"] or DEFAULT_CONFIG["issuer"]],
+        "oidc_auth_url": cfg["oidc_auth_url"], "jwks_url": cfg["jwks_url"], "token_url": cfg["token_url"],
+        "created_at": 0,
+    }
+
+
+async def load_tenant(tenant_id: str) -> Optional[dict]:
+    """The tenant record, or None. The built-in tenant exists in local mode only."""
+    if not isinstance(tenant_id, str) or not _TENANT_ID_RE.fullmatch(tenant_id):
+        return None
+    if tenant_id == LOCAL_TENANT_ID:
+        return None if HOSTED else local_tenant()
+    return await store.get_tenant(tenant_id)
+
+
+async def tenant_or_404(tenant_id: str) -> dict:
+    tenant = await load_tenant(tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return tenant
+
+
+async def tenant_of_launch(launch: dict) -> dict:
+    """A launch's tenant is whatever the launch record says; never a request parameter."""
+    tenant = await load_tenant(launch.get("tenant_id", ""))
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Launch not found")
+    return tenant
+
+
+async def require_principal(request: Request) -> str:
+    principal = await auth.get_principal(request)
+    if not principal:
+        raise HTTPException(status_code=401, detail="Sign in required")
+    return principal
+
+
+async def owned_tenant(principal: str, tenant_id: str) -> dict:
+    """The caller's own tenant. A tenant that is someone else's answers exactly like one that does not exist."""
+    tenant = await load_tenant(tenant_id)
+    if tenant is None or tenant.get("owner") != principal:
+        raise HTTPException(status_code=404, detail="Not found")
+    return tenant
+
+
+async def public_base() -> str:
+    if HOSTED:
+        return PUBLIC_BACKEND_URL
+    return (await get_ngrok_url()) or PUBLIC_BACKEND_URL
+
+
+def tenant_urls(base: str, tenant_id: str) -> dict:
+    """What an owner pastes into the Developer Portal. /launch is a Tool Redirect URL too, because
+    Blackboard rejects deep-linked items whose URL is not in that list."""
+    root = f"{base}/t/{tenant_id}"
+    return {
+        "login_initiation": f"{root}/oidc-login",
+        "redirect_urls": [f"{root}/redirect", f"{root}/launch"],
+        "jwks": f"{root}/jwks",
+        "target_link_uri": f"{root}/launch",
+    }
+
+
+def public_tenant(tenant: dict) -> dict:
+    return {k: tenant.get(k) for k in ("id", "label", "client_id", "deployment_id", "issuers", "created_at")} | {
+        "builtin": bool(tenant.get("builtin")),
+    }
+
+
 def is_dashboard_request(request: Request) -> bool:
-    """Loopback client, no proxy headers, Host is localhost/127.0.0.1 (DNS rebinding), and any Origin is ours."""
+    """Loopback client, no proxy headers, Host is localhost/127.0.0.1 (DNS rebinding), and any Origin is ours.
+    Never true in hosted mode: behind Lambda every request comes from 127.0.0.1."""
+    if HOSTED:
+        return False
     if not is_local_request(request):
         return False
     if not _LOCAL_HOST_RE.match(request.headers.get("host", "").lower()):
@@ -534,7 +702,7 @@ def unverified_claims(token: str) -> dict:
 
 
 async def validate_lti_jwt(
-    token: str, expected_nonce: str
+    token: str, expected_nonce: str, tenant: dict
 ) -> tuple[bool, dict, str]:
     """
     Returns (valid, payload, error). The payload is returned only when the signature verified
@@ -545,7 +713,7 @@ async def validate_lti_jwt(
     except PyJWTError as e:
         return False, {}, f"Cannot decode JWT header: {e}"
 
-    client_id = config.get("client_id", "")
+    client_id = tenant.get("client_id", "")
     if not client_id:
         return False, {}, "Invalid audience — Application Key (client_id) is not configured in Settings"
 
@@ -554,7 +722,8 @@ async def validate_lti_jwt(
     if alg not in ALLOWED_ALGS:
         return False, {}, f"Unsupported algorithm: {alg}"
 
-    keys = await fetch_jwks()
+    jwks_url = tenant.get("jwks_url") or DEFAULT_CONFIG["jwks_url"]
+    keys = await fetch_jwks(url=jwks_url)
     if not keys:
         return (
             False,
@@ -564,12 +733,12 @@ async def validate_lti_jwt(
 
     signing_key = next((k for k in keys if k.get("kid") == kid), None)
     if not signing_key:
-        keys = await fetch_jwks(force=True)
+        keys = await fetch_jwks(force=True, url=jwks_url)
         signing_key = next((k for k in (keys or []) if k.get("kid") == kid), None)
     if not signing_key:
         return False, {}, f"No JWKS key found for kid={kid!r}"
 
-    issuer = config.get("issuer", "https://developer.blackboard.com")
+    issuers = list(tenant.get("issuers") or DEFAULT_ISSUERS)   # any listed issuer is accepted
     try:
         public_key = PyJWK.from_dict(signing_key).key
         payload = jwt.decode(
@@ -577,7 +746,7 @@ async def validate_lti_jwt(
             public_key,
             algorithms=list(ALLOWED_ALGS),
             audience=client_id,
-            issuer=issuer,
+            issuer=issuers,
             leeway=60,
             options={"require": ["exp", "iat", "nonce", "iss", "aud"]},
         )
@@ -604,7 +773,7 @@ async def validate_lti_jwt(
     if lti_version != "1.3.0":
         return False, payload, f"Unexpected LTI version: {lti_version!r} (expected '1.3.0')"
 
-    expected_deployment = config.get("deployment_id", "")
+    expected_deployment = tenant.get("deployment_id", "")
     if expected_deployment:
         got = payload.get("https://purl.imsglobal.org/spec/lti/claim/deployment_id")
         if got != expected_deployment:
@@ -764,15 +933,23 @@ async def cleanup_expired_states():
 
 # ── App ──────────────────────────────────────────────────────────────────────
 
-app = FastAPI(title="BB LTI Tester", docs_url=None, redoc_url=None)
+app = FastAPI(title="BB LTI Tester", docs_url=None, redoc_url=None,
+              openapi_url=None if HOSTED else "/openapi.json")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,  # no cookies are used; the launch token is a header
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Launch-Token", "ngrok-skip-browser-warning"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Launch-Token", "ngrok-skip-browser-warning", "Authorization"],
 )
+
+app.state.mode = MODE
+app.state.dashboard_check = is_dashboard_request
+
+# Routes that exist in local mode only (single built-in tenant, this machine's dashboard, LTI 1.1, ngrok,
+# endpoint check). They are attached to the app at the bottom of this file, and not in hosted mode.
+legacy = APIRouter()
 
 _pub_pem: bytes = b""
 _jwks_response: dict = {}
@@ -781,31 +958,36 @@ _jwks_response: dict = {}
 @app.on_event("startup")
 async def startup():
     global config, _pub_pem, _jwks_response
-    config = await load_config()
-    await ensure_lti11_credentials()
-    _, _pub_pem = ensure_keys()
-    _jwks_response = public_key_to_jwks(_pub_pem)
+    if not HOSTED:  # hosted mode never reads settings.json
+        config = await load_config()
+        await ensure_lti11_credentials()
+    if not HOSTED:  # hosted tenants have their own keys in the store; keys/ is never used
+        _, _pub_pem = ensure_keys()
+        _jwks_response = public_key_to_jwks(_pub_pem)
     asyncio.create_task(cleanup_expired_states())
 
 
 # ── LTI endpoints ─────────────────────────────────────────────────────────────
 
-@app.get("/login")
-@app.get("/oidc-login")
-async def oidc_login(request: Request):
-    """Step 1: Receive OIDC initiation from Blackboard."""
+async def _oidc_login(request: Request, tenant: dict, params, redirect_path: str):
+    """Step 1: Receive OIDC initiation from Blackboard for one tenant."""
     # uvicorn already resolves the real client from the proxy chain; a client-supplied X-Forwarded-For is not trusted here
     caller = request.client.host if request.client else ""
-    if not await store.rate_hit(caller, OIDC_LOGIN_LIMIT, OIDC_LOGIN_WINDOW):
+    if not await store.rate_hit(f"oidc:{caller}", OIDC_LOGIN_LIMIT, OIDC_LOGIN_WINDOW):
         return HTMLResponse("Too many login attempts, slow down.", status_code=429)
 
-    p = request.query_params
+    p = params
     login_hint = p.get("login_hint", "")
     lti_message_hint = p.get("lti_message_hint", "")
     target_link_uri = p.get("target_link_uri", "")
-    client_id = p.get("client_id") or config.get("client_id", "")
+    # Local mode keeps taking the client_id Blackboard sends (hard-coded ids are checked against it). A hosted
+    # tenant always uses its own, so a request cannot pick another registration.
+    if HOSTED:
+        client_id = tenant.get("client_id", "")
+    else:
+        client_id = p.get("client_id") or tenant.get("client_id", "")
 
-    oidc_auth_url = config.get("oidc_auth_url")
+    oidc_auth_url = tenant.get("oidc_auth_url")
     if not oidc_auth_url:
         return HTMLResponse(
             "<h2>Error: OIDC Auth URL not configured. Open the LTI Tester and go to Settings.</h2>",
@@ -814,16 +996,17 @@ async def oidc_login(request: Request):
 
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
-    await store.put_state(state, {
+    await store.put_state(tenant["id"], state, {
         "nonce": nonce,
         "initiated_at": time.time(),
         "login_hint": login_hint,
         "lti_message_hint": lti_message_hint,
         "target_link_uri": target_link_uri,
         "client_id": client_id,
+        "tenant_id": tenant["id"],
     }, STATE_TTL)
 
-    redirect_uri = f"{PUBLIC_BACKEND_URL}/redirect"
+    redirect_uri = f"{PUBLIC_BACKEND_URL}{redirect_path}"
 
     auth_params = {
         "response_type": "id_token",
@@ -865,21 +1048,25 @@ async def oidc_login(request: Request):
         "duration_ms": 0,
         "error": None,
     }
-    await store.add_exchange(oidc_exchange)
+    await store.add_exchange(tenant["id"], oidc_exchange)
 
     return RedirectResponse(url=f"{oidc_auth_url}?{params}", status_code=302)
 
 
-@app.post("/redirect")
-async def lti_redirect(
-    request: Request,
-    id_token: str = Form(...),
-    state: str = Form(...),
-):
+async def _lti_redirect(request: Request, tenant: dict, id_token: str, state: str):
     """Step 2: Receive id_token POST from Blackboard, validate, store, redirect to SPA."""
-    state_data = await store.pop_state(state)
+    tid = tenant["id"]
+    # A state created for another tenant is not found here (and is left alone for its own tenant)
+    if HOSTED and not await store.rate_hit(f"redirect:{request.client.host if request.client else ''}",
+                                           OIDC_LOGIN_LIMIT, OIDC_LOGIN_WINDOW):
+        return HTMLResponse("Too many requests, slow down.", status_code=429)
+    state_data = await store.pop_state(tid, state)
+    if HOSTED and not state_data:
+        # Nothing is stored: anyone can POST here, and junk must not push the owner's real launches out
+        return HTMLResponse("Unknown or expired state. Start the launch again from your Blackboard LMS course.",
+                            status_code=400)
 
-    launch_id = str(uuid.uuid4())[:8]
+    launch_id = new_launch_id()
     received_at = time.time()
 
     token, token_hash = new_launch_token()
@@ -903,7 +1090,7 @@ async def lti_redirect(
                 "step3_token_received": received_at,
             },
         }
-        await store.add_launch(launch)
+        await store.add_launch(tid, launch)
         return RedirectResponse(
             url=launch_redirect_url(launch_id, token, "&error=invalid_state"),
             status_code=302,
@@ -914,7 +1101,7 @@ async def lti_redirect(
     except Exception:
         header = {}
 
-    is_valid, payload, error = await validate_lti_jwt(id_token, state_data["nonce"])
+    is_valid, payload, error = await validate_lti_jwt(id_token, state_data["nonce"], tenant)
 
     # Capture what Blackboard sent us
     bb_token_exchange_id = str(uuid.uuid4())[:8]
@@ -925,7 +1112,7 @@ async def lti_redirect(
         "launch_id": launch_id,
         "request": {
             "method": "POST",
-            "url": "/redirect (Blackboard → Tool)",
+            "url": request.url.path + " (Blackboard → Tool)",
             "headers": {"Content-Type": "application/x-www-form-urlencoded"},
             "body": {
                 "state": state,
@@ -949,13 +1136,13 @@ async def lti_redirect(
         "duration_ms": 0,
         "error": None if is_valid else error,
     }
-    await store.add_exchange(bb_exchange)
+    await store.add_exchange(tid, bb_exchange)
 
     # A token whose signature did not verify is not kept: only the error and the header are stored
     launch = {
         "id": launch_id,
         "token_hash": token_hash,
-            "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
+        "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
         "received_at": received_at,
         "valid": is_valid,
         "validation_error": error if not is_valid else "",
@@ -966,18 +1153,83 @@ async def lti_redirect(
         "exchange_ids": [bb_token_exchange_id],
         "version": "1.3",
         "target_link_uri": (payload or {}).get("https://purl.imsglobal.org/spec/lti/claim/target_link_uri", ""),
-        "lti1p1": verify_lti1p1_consumer_key_sign(payload, config.get("client_id", "")),
+        # the LTI 1.1 migration check needs the 1.1 secret, which only local mode has
+        "lti1p1": None if HOSTED else verify_lti1p1_consumer_key_sign(payload, tenant.get("client_id", "")),
     }
-    await store.add_launch(launch)
+    await store.add_launch(tid, launch)
 
     suffix = "" if is_valid else "&error=validation_failed"
     return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=302)
 
 
+# Per-tenant public routes (hosted and local)
+
+@app.get("/t/{tid}/login")
+@app.get("/t/{tid}/oidc-login")
+async def tenant_oidc_login(request: Request, tid: str):
+    tenant = await load_tenant(tid)
+    if tenant is None:
+        return HTMLResponse("Not found", status_code=404)
+    return await _oidc_login(request, tenant, request.query_params, f"/t/{tid}/redirect")
+
+
+@app.post("/t/{tid}/redirect")
+async def tenant_redirect(
+    request: Request,
+    tid: str,
+    id_token: str = Form(...),
+    state: str = Form(...),
+):
+    tenant = await load_tenant(tid)
+    if tenant is None:
+        return HTMLResponse("Not found", status_code=404)
+    return await _lti_redirect(request, tenant, id_token, state)
+
+
+@app.get("/t/{tid}/launch")
+@app.post("/t/{tid}/launch")
+async def tenant_launch(request: Request, tid: str):
+    """Target Link URI. Launches arrive through the login and redirect routes; this URL is also a Tool
+    Redirect URL so deep-linked items are accepted. A request carrying a login_hint is treated as a
+    login initiation, which is what some platforms send to the target link."""
+    tenant = await load_tenant(tid)
+    if tenant is None:
+        return HTMLResponse("Not found", status_code=404)
+    params = dict(request.query_params)
+    if request.method == "POST":
+        try:
+            params.update({k: v for k, v in (await request.form()).items() if isinstance(v, str)})
+        except Exception:
+            pass
+    if params.get("login_hint"):
+        return await _oidc_login(request, tenant, params, f"/t/{tid}/redirect")
+    return HTMLResponse(
+        "<h2>BB LTI Tester</h2><p>Launch this tool from your Blackboard LMS course. "
+        "Opening this address directly does nothing.</p>"
+    )
+
+
+# Legacy un-scoped routes (local mode: they act on the built-in tenant)
+
+@legacy.get("/login")
+@legacy.get("/oidc-login")
+async def oidc_login(request: Request):
+    return await _oidc_login(request, local_tenant(), request.query_params, "/redirect")
+
+
+@legacy.post("/redirect")
+async def lti_redirect(
+    request: Request,
+    id_token: str = Form(...),
+    state: str = Form(...),
+):
+    return await _lti_redirect(request, local_tenant(), id_token, state)
+
+
 # ── LTI 1.1 launch endpoint ───────────────────────────────────────────────────
 
-@app.post("/lti11/launch")
-@app.post("/lti11")
+@legacy.post("/lti11/launch")
+@legacy.post("/lti11")
 async def lti11_launch(request: Request):
     """LTI 1.1 tool provider: verify the OAuth 1.0a signature, record the launch, show the result page."""
     raw = (await request.body()).decode("utf-8", "replace")
@@ -1015,12 +1267,12 @@ async def lti11_launch(request: Request):
                 or k.startswith(("lis_person_", "custom_", "ext_", "lis_"))):
             highlighted[k] = v
 
-    launch_id = str(uuid.uuid4())[:8]
+    launch_id = new_launch_id()
     token, token_hash = new_launch_token()
     launch = {
         "id": launch_id,
         "token_hash": token_hash,
-            "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
+        "token_expires_at": time.time() + LAUNCH_TOKEN_TTL,
         "received_at": time.time(),
         "version": "1.1",
         "valid": ok,
@@ -1037,21 +1289,30 @@ async def lti11_launch(request: Request):
         "note": ("ContentItemSelectionRequest received and recorded; not implemented by this tool"
                  if msg_type == "ContentItemSelectionRequest" else ""),
     }
-    await store.add_launch(launch)
+    await store.add_launch(LOCAL_TENANT_ID, launch)
 
     suffix = "" if ok else "&error=validation_failed"
     return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=303)
 
 
-@app.get("/jwks")
+@legacy.get("/jwks")
 async def get_jwks():
-    """Tool's public JWKS — Blackboard uses this to verify messages the tool signs."""
+    """Local mode's public JWKS (keys/ files). Hosted tenants publish /t/<id>/jwks instead."""
     return JSONResponse(_jwks_response)
+
+
+@app.get("/t/{tid}/jwks")
+async def tenant_jwks_route(tid: str):
+    """Tool's public JWKS for one tenant — Blackboard uses this to verify messages the tenant's tool signs."""
+    tenant = await load_tenant(tid)
+    if tenant is None:
+        return HTMLResponse("Not found", status_code=404)
+    return JSONResponse(await tenant_jwks(tenant))
 
 
 # ── API endpoints ─────────────────────────────────────────────────────────────
 
-@app.get("/api/status", dependencies=[Depends(require_dashboard)])
+@legacy.get("/api/status", dependencies=[Depends(require_dashboard)])
 async def api_status():
     ngrok_url = await get_ngrok_url()
     cfg = config
@@ -1063,8 +1324,8 @@ async def api_status():
         "ngrok_url": ngrok_url,
         "config_complete": config_complete,
         "pending_states": await store.count_states(),
-        "launch_count": len(await store.list_launches()),
-        "exchange_count": len(await store.list_exchanges()),
+        "launch_count": await store.count_launches(LOCAL_TENANT_ID),
+        "exchange_count": await store.count_exchanges(LOCAL_TENANT_ID),
         "registration_urls": {
             "oidc_login": f"{ngrok_url}/oidc-login" if ngrok_url else None,
             "redirect": f"{ngrok_url}/redirect" if ngrok_url else None,
@@ -1074,27 +1335,34 @@ async def api_status():
     }
 
 
-@app.get("/api/launches", dependencies=[Depends(require_dashboard)])
+def _launch_list_item(l: dict) -> dict:
+    return {k: v for k, v in l.items() if k not in ("raw_token", "token_hash", "token_expires_at")}
+
+
+@legacy.get("/api/launches", dependencies=[Depends(require_dashboard)])
 async def api_launches():
-    return [
-        {k: v for k, v in l.items() if k not in ("raw_token", "token_hash", "token_expires_at")}
-        for l in await store.list_launches()
-    ]
+    return [_launch_list_item(l) for l in await store.list_launches(LOCAL_TENANT_ID)]
 
 
 @app.get("/api/launches/{launch_id}")
 async def api_launch_detail(request: Request, launch_id: str):
-    # Invalid launches stay viewable (that is how their error is shown); they just cannot use services
-    return public_launch(await authorize_launch(request, launch_id, require_valid=False))
+    # Invalid launches stay viewable (that is how their error is shown); they just cannot use services.
+    # Launch-token route: also served in hosted mode, because the tool page loads its launch here.
+    launch = await authorize_launch(request, launch_id, require_valid=False)
+    out = public_launch(launch)
+    if launch.get("tenant_id") != LOCAL_TENANT_ID:
+        # the tool page's default deep-link Target Link URI: one of the tenant's Tool Redirect URLs
+        out["tenant_launch_url"] = tenant_urls(PUBLIC_BACKEND_URL, launch["tenant_id"])["target_link_uri"]
+    return out
 
 
-@app.delete("/api/launches", dependencies=[Depends(require_dashboard)])
+@legacy.delete("/api/launches", dependencies=[Depends(require_dashboard)])
 async def api_clear_launches():
-    await store.clear_launches()
+    await store.clear_launches(LOCAL_TENANT_ID)
     return {"ok": True}
 
 
-@app.get("/api/config", dependencies=[Depends(require_dashboard)])
+@legacy.get("/api/config", dependencies=[Depends(require_dashboard)])
 async def api_get_config(request: Request, reveal: int = 0):
     out = dict(config)
     if not (reveal and is_local_request(request)) and out.get("lti11_secret"):
@@ -1102,7 +1370,7 @@ async def api_get_config(request: Request, reveal: int = 0):
     return out
 
 
-@app.post("/api/config", dependencies=[Depends(require_dashboard)])
+@legacy.post("/api/config", dependencies=[Depends(require_dashboard)])
 async def api_save_config(request: Request):
     global config
     body = await request.json()
@@ -1119,7 +1387,7 @@ async def api_save_config(request: Request):
     return {"ok": True}
 
 
-@app.get("/api/ngrok", dependencies=[Depends(require_dashboard)])
+@legacy.get("/api/ngrok", dependencies=[Depends(require_dashboard)])
 async def api_ngrok():
     return {"url": await get_ngrok_url()}
 
@@ -1131,22 +1399,22 @@ async def health():
 
 # ── HTTP Exchange log ─────────────────────────────────────────────────────────
 
-@app.get("/api/exchanges", dependencies=[Depends(require_dashboard)])
+@legacy.get("/api/exchanges", dependencies=[Depends(require_dashboard)])
 async def api_exchanges():
-    return await store.list_exchanges()
+    return await store.list_exchanges(LOCAL_TENANT_ID)
 
 
-@app.get("/api/exchanges/{exchange_id}", dependencies=[Depends(require_dashboard)])
+@legacy.get("/api/exchanges/{exchange_id}", dependencies=[Depends(require_dashboard)])
 async def api_exchange_detail(exchange_id: str):
-    ex = await store.get_exchange(exchange_id)
+    ex = await store.get_exchange(LOCAL_TENANT_ID, exchange_id)
     if not ex:
         raise HTTPException(status_code=404, detail="Exchange not found")
     return ex
 
 
-@app.delete("/api/exchanges", dependencies=[Depends(require_dashboard)])
+@legacy.delete("/api/exchanges", dependencies=[Depends(require_dashboard)])
 async def api_clear_exchanges():
-    await store.clear_exchanges()
+    await store.clear_exchanges(LOCAL_TENANT_ID)
     return {"ok": True}
 
 
@@ -1157,12 +1425,14 @@ async def api_ags_lineitems(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
     launch = await authorize_launch(request, launch_id, privileged_only=True)
+    tenant = await tenant_of_launch(launch)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitems_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"))
 
     try:
         token, token_ex_id = await get_service_token(
+            tenant,
             ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly"],
             launch_id=launch_id,
         )
@@ -1178,6 +1448,7 @@ async def api_ags_lineitems(request: Request):
         },
         operation="ags_list_lineitems",
         launch_id=launch_id,
+        tenant_id=tenant["id"],
     )
     if not r.is_success:
         raise HTTPException(status_code=r.status_code, detail=r.text)
@@ -1186,7 +1457,7 @@ async def api_ags_lineitems(request: Request):
     return {
         "lineitems": r.json(),
         "launch_id": launch_id,
-        "exchanges": await get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(tenant["id"], ex_ids),
     }
 
 
@@ -1195,6 +1466,7 @@ async def api_ags_create_lineitem(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
     launch = await authorize_launch(request, launch_id, privileged_only=True)
+    tenant = await tenant_of_launch(launch)
     payload = launch.get("payload", {})
     ags_claim = payload.get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitems_url = ags_claim.get("lineitems")
@@ -1203,6 +1475,7 @@ async def api_ags_create_lineitem(request: Request):
 
     try:
         token, token_ex_id = await get_service_token(
+            tenant,
             ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"],
             launch_id=launch_id,
         )
@@ -1228,12 +1501,13 @@ async def api_ags_create_lineitem(request: Request):
         json_body=lineitem_body,
         operation="ags_create_lineitem",
         launch_id=launch_id,
+        tenant_id=tenant["id"],
     )
     if not r.is_success:
         raise HTTPException(status_code=r.status_code, detail=r.text)
 
     ex_ids = [i for i in [token_ex_id, service_ex_id] if i]
-    return {**r.json(), "exchanges": await get_exchanges_by_ids(ex_ids)}
+    return {**r.json(), "exchanges": await get_exchanges_by_ids(tenant["id"], ex_ids)}
 
 
 @app.post("/api/ags/scores")
@@ -1241,6 +1515,7 @@ async def api_ags_scores(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
     launch = await authorize_launch(request, launch_id)
+    tenant = await tenant_of_launch(launch)
     ags_claim = launch.get("payload", {}).get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     learner = request.state.via_token and not launch_is_privileged(launch)
     # A learner may only score the exact line item of their own launch
@@ -1254,6 +1529,7 @@ async def api_ags_scores(request: Request):
 
     try:
         token, token_ex_id = await get_service_token(
+            tenant,
             ["https://purl.imsglobal.org/spec/lti-ags/scope/score"],
             launch_id=launch_id,
         )
@@ -1282,6 +1558,7 @@ async def api_ags_scores(request: Request):
         json_body=score_payload,
         operation="ags_submit_score",
         launch_id=launch_id,
+        tenant_id=tenant["id"],
     )
     if not r.is_success:
         raise HTTPException(status_code=r.status_code, detail=r.text)
@@ -1291,7 +1568,7 @@ async def api_ags_scores(request: Request):
         "ok": True,
         "status": r.status_code,
         "score_sent": score_payload,
-        "exchanges": await get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(tenant["id"], ex_ids),
     }
 
 
@@ -1300,11 +1577,13 @@ async def api_ags_results(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
     launch = await authorize_launch(request, launch_id, privileged_only=True)
+    tenant = await tenant_of_launch(launch)
     ags_claim = launch.get("payload", {}).get("https://purl.imsglobal.org/spec/lti-ags/claim/endpoint", {})
     lineitem_url = resolve_lineitem_url(ags_claim, body.get("lineitem_url"), "lineitem")
 
     try:
         token, token_ex_id = await get_service_token(
+            tenant,
             ["https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly"],
             launch_id=launch_id,
         )
@@ -1321,6 +1600,7 @@ async def api_ags_results(request: Request):
         },
         operation="ags_get_results",
         launch_id=launch_id,
+        tenant_id=tenant["id"],
     )
     if not r.is_success:
         raise HTTPException(status_code=r.status_code, detail=r.text)
@@ -1328,7 +1608,7 @@ async def api_ags_results(request: Request):
     ex_ids = [i for i in [token_ex_id, service_ex_id] if i]
     return {
         "results": r.json(),
-        "exchanges": await get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(tenant["id"], ex_ids),
     }
 
 
@@ -1385,6 +1665,7 @@ async def api_nrps_memberships(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
     launch = await authorize_launch(request, launch_id, privileged_only=True)
+    tenant = await tenant_of_launch(launch)
     payload = launch.get("payload", {})
     nrps_claim = payload.get("https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice", {})
     memberships_url = nrps_claim.get("context_memberships_url")
@@ -1393,6 +1674,7 @@ async def api_nrps_memberships(request: Request):
 
     try:
         token, token_ex_id = await get_service_token(
+            tenant,
             ["https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly"],
             launch_id=launch_id,
         )
@@ -1418,6 +1700,7 @@ async def api_nrps_memberships(request: Request):
             },
             operation="nrps_memberships",
             launch_id=launch_id,
+            tenant_id=tenant["id"],
         )
         page_ex_ids.append(page_ex_id)
         if not r.is_success:
@@ -1438,7 +1721,7 @@ async def api_nrps_memberships(request: Request):
     return {
         "members": members,
         "count": len(members),
-        "exchanges": await get_exchanges_by_ids(ex_ids),
+        "exchanges": await get_exchanges_by_ids(tenant["id"], ex_ids),
     }
 
 
@@ -1447,6 +1730,7 @@ async def api_deep_link_response(request: Request):
     body = await request.json()
     launch_id = body.get("launch_id", "")
     launch = await authorize_launch(request, launch_id, privileged_only=True)
+    tenant = await tenant_of_launch(launch)
     payload = launch.get("payload", {})
     dl_settings = payload.get(
         "https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings", {}
@@ -1459,24 +1743,21 @@ async def api_deep_link_response(request: Request):
     content_items = body.get("content_items", [])
     now = int(time.time())
     claims = {
-        "iss": config.get("client_id"),
-        "aud": config.get("issuer", "https://developer.blackboard.com"),
+        "iss": tenant.get("client_id"),
+        # the platform that launched us: the launch's own iss, not a guess from the tenant's issuer list
+        "aud": payload.get("iss") or (tenant.get("issuers") or DEFAULT_ISSUERS)[0],
         "iat": now,
         "exp": now + 600,
         "nonce": secrets.token_urlsafe(16),
         "https://purl.imsglobal.org/spec/lti/claim/message_type": "LtiDeepLinkingResponse",
         "https://purl.imsglobal.org/spec/lti/claim/version": "1.3.0",
-        "https://purl.imsglobal.org/spec/lti/claim/deployment_id": payload.get("https://purl.imsglobal.org/spec/lti/claim/deployment_id", config.get("deployment_id", "")),
+        "https://purl.imsglobal.org/spec/lti/claim/deployment_id": payload.get("https://purl.imsglobal.org/spec/lti/claim/deployment_id", tenant.get("deployment_id", "")),
         "https://purl.imsglobal.org/spec/lti-dl/claim/content_items": content_items,
     }
     if dl_data:
         claims["https://purl.imsglobal.org/spec/lti-dl/claim/data"] = dl_data
 
-    priv_pem = (KEYS_DIR / "private.pem").read_text()
-    signed_token = jwt.encode(
-        claims, priv_pem, algorithm="RS256",
-        headers={"kid": "lti-tester-key-1"},
-    )
+    signed_token = await sign_for_tenant(tenant, claims)
 
     # Log the deep link response we're about to send
     dl_ex_id = str(uuid.uuid4())[:8]
@@ -1510,13 +1791,13 @@ async def api_deep_link_response(request: Request):
         "duration_ms": 0,
         "error": None,
     }
-    await store.add_exchange(dl_exchange)
+    await store.add_exchange(tenant["id"], dl_exchange)
 
     return {
         "jwt": signed_token,
         "deep_link_return_url": return_url,
         "claims_sent": claims,
-        "exchanges": await get_exchanges_by_ids([dl_ex_id]),
+        "exchanges": await get_exchanges_by_ids(tenant["id"], [dl_ex_id]),
     }
 
 
@@ -1530,6 +1811,168 @@ async def api_ags_scopes(request: Request, launch_id: str):
         "lineitems": ags_claim.get("lineitems"),
         "lineitem": ags_claim.get("lineitem"),
     }
+
+
+# ── Tenant management (owner only) ────────────────────────────────────────────
+# Every route resolves the caller (auth.get_principal) and then the tenant through owned_tenant(), so a
+# tenant that belongs to someone else answers 404, the same as one that does not exist.
+
+def _clean_text(value, what: str, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=f"{what} must be text")
+    value = value.strip()
+    if len(value) > max_len or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise HTTPException(status_code=422, detail=f"{what} must be at most {max_len} characters, with no control characters")
+    return value
+
+
+def validate_tenant_input(body, *, creating: bool) -> dict:
+    """Checked, cleaned fields from a create/update body. Unknown keys are ignored (never stored)."""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Body must be a JSON object")
+    out: dict = {}
+    if "label" in body or creating:
+        out["label"] = _clean_text(body.get("label", ""), "label", TENANT_LABEL_MAX) or "Untitled"
+    if "client_id" in body or creating:
+        cid = _clean_text(body.get("client_id", ""), "client_id", 128)
+        if not _CLIENT_ID_RE.fullmatch(cid):
+            raise HTTPException(status_code=422, detail="client_id (Application Key) must be 8 to 128 characters: letters, digits, . _ -")
+        out["client_id"] = cid
+    if "deployment_id" in body:
+        did = _clean_text(body.get("deployment_id") or "", "deployment_id", 128)
+        if did and not _DEPLOYMENT_ID_RE.fullmatch(did):
+            raise HTTPException(status_code=422, detail="deployment_id may only contain letters, digits, . _ : -")
+        out["deployment_id"] = did
+    elif creating:
+        out["deployment_id"] = ""
+    if "issuers" in body:
+        iss = body["issuers"]
+        if (not isinstance(iss, list) or not iss or len(iss) > len(ALLOWED_ISSUERS)
+                or any(not isinstance(i, str) or i not in ALLOWED_ISSUERS for i in iss) or len(set(iss)) != len(iss)):
+            raise HTTPException(status_code=422, detail="issuers must be a non-empty list drawn from: " + ", ".join(ALLOWED_ISSUERS))
+        out["issuers"] = list(iss)
+    elif creating:
+        out["issuers"] = list(DEFAULT_ISSUERS)
+    return out
+
+
+async def _read_json(request: Request):
+    try:
+        return await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+
+
+async def _tenant_view(tenant: dict) -> dict:
+    return {**public_tenant(tenant), "urls": tenant_urls(await public_base(), tenant["id"])}
+
+
+@app.get("/api/tenants")
+async def api_list_tenants(principal: str = Depends(require_principal)):
+    tenants = await store.list_tenants(principal)
+    if principal == LOCAL_TENANT_ID and not HOSTED:
+        tenants = [local_tenant()] + tenants
+    return {"tenants": [await _tenant_view(t) for t in tenants], "max_tenants": MAX_TENANTS_PER_OWNER}
+
+
+@app.post("/api/tenants", status_code=201)
+async def api_create_tenant(request: Request, principal: str = Depends(require_principal)):
+    fields = validate_tenant_input(await _read_json(request), creating=True)
+    # The built-in local tenant does not count toward the cap
+    if len(await store.list_tenants(principal)) >= MAX_TENANTS_PER_OWNER:
+        raise HTTPException(status_code=409, detail=f"At most {MAX_TENANTS_PER_OWNER} tenants per person; delete one first")
+    tenant = {
+        "id": secrets.token_urlsafe(9),   # random; never derived from a name or email
+        "owner": principal,
+        **fields,
+        "oidc_auth_url": DEFAULT_CONFIG["oidc_auth_url"],
+        "jwks_url": DEFAULT_CONFIG["jwks_url"],
+        "token_url": DEFAULT_CONFIG["token_url"],
+        "created_at": time.time(),
+    }
+    await store.put_tenant_key(tenant["id"], generate_tenant_key_pem())
+    await store.put_tenant(tenant)
+    return await _tenant_view(tenant)
+
+
+@app.get("/api/tenants/{tid}")
+async def api_get_tenant(tid: str, principal: str = Depends(require_principal)):
+    return await _tenant_view(await owned_tenant(principal, tid))
+
+
+@app.put("/api/tenants/{tid}")
+async def api_update_tenant(request: Request, tid: str, principal: str = Depends(require_principal)):
+    tenant = await owned_tenant(principal, tid)
+    if tenant.get("builtin"):
+        raise HTTPException(status_code=400, detail="The built-in local tenant is edited in Settings")
+    tenant.update(validate_tenant_input(await _read_json(request), creating=False))
+    await store.put_tenant(tenant)
+    return await _tenant_view(tenant)
+
+
+@app.delete("/api/tenants/{tid}")
+async def api_delete_tenant(tid: str, principal: str = Depends(require_principal)):
+    tenant = await owned_tenant(principal, tid)
+    if tenant.get("builtin"):
+        raise HTTPException(status_code=400, detail="The built-in local tenant cannot be deleted")
+    await store.delete_tenant(tenant["id"])
+    return {"ok": True}
+
+
+@app.get("/api/tenants/{tid}/status")
+async def api_tenant_status(tid: str, principal: str = Depends(require_principal)):
+    tenant = await owned_tenant(principal, tid)
+    return {
+        "tenant": public_tenant(tenant),
+        "config_complete": bool(tenant.get("client_id") and tenant.get("oidc_auth_url") and tenant.get("jwks_url")),
+        "launch_count": await store.count_launches(tid),
+        "exchange_count": await store.count_exchanges(tid),
+        "registration_urls": tenant_urls(await public_base(), tid),
+    }
+
+
+@app.get("/api/tenants/{tid}/launches")
+async def api_tenant_launches(tid: str, principal: str = Depends(require_principal)):
+    await owned_tenant(principal, tid)
+    return [_launch_list_item(l) for l in await store.list_launches(tid)]
+
+
+@app.delete("/api/tenants/{tid}/launches")
+async def api_tenant_clear_launches(tid: str, principal: str = Depends(require_principal)):
+    await owned_tenant(principal, tid)
+    await store.clear_launches(tid)
+    return {"ok": True}
+
+
+@app.get("/api/tenants/{tid}/launches/{launch_id}")
+async def api_tenant_launch_detail(tid: str, launch_id: str, principal: str = Depends(require_principal)):
+    await owned_tenant(principal, tid)
+    launch = await store.get_launch(launch_id, tid)
+    if not launch:
+        raise HTTPException(status_code=404, detail="Not found")
+    return public_launch(launch)
+
+
+@app.get("/api/tenants/{tid}/exchanges")
+async def api_tenant_exchanges(tid: str, principal: str = Depends(require_principal)):
+    await owned_tenant(principal, tid)
+    return await store.list_exchanges(tid)
+
+
+@app.delete("/api/tenants/{tid}/exchanges")
+async def api_tenant_clear_exchanges(tid: str, principal: str = Depends(require_principal)):
+    await owned_tenant(principal, tid)
+    await store.clear_exchanges(tid)
+    return {"ok": True}
+
+
+@app.get("/api/tenants/{tid}/exchanges/{exchange_id}")
+async def api_tenant_exchange_detail(tid: str, exchange_id: str, principal: str = Depends(require_principal)):
+    await owned_tenant(principal, tid)
+    ex = await store.get_exchange(tid, exchange_id)
+    if not ex:
+        raise HTTPException(status_code=404, detail="Not found")
+    return ex
 
 
 # ── Endpoint check ────────────────────────────────────────────────────────────
@@ -1868,12 +2311,12 @@ def ec_public_state(since: int = 0) -> dict:
     }
 
 
-@app.get("/api/endpoint-check/status", dependencies=[Depends(require_dashboard)])
+@legacy.get("/api/endpoint-check/status", dependencies=[Depends(require_dashboard)])
 async def api_ec_status(since: int = 0):
     return ec_public_state(max(since, 0))
 
 
-@app.post("/api/endpoint-check/start", dependencies=[Depends(require_dashboard)])
+@legacy.post("/api/endpoint-check/start", dependencies=[Depends(require_dashboard)])
 async def api_ec_start(request: Request):
     global _ec_run, _ec_task
     try:
@@ -1900,7 +2343,7 @@ async def api_ec_start(request: Request):
     return {"started": True}
 
 
-@app.post("/api/endpoint-check/stop", dependencies=[Depends(require_dashboard)])
+@legacy.post("/api/endpoint-check/stop", dependencies=[Depends(require_dashboard)])
 async def api_ec_stop():
     if _ec_run.get("state") in ("starting", "running"):
         _ec_run["stop_requested"] = True
@@ -1912,6 +2355,9 @@ async def api_ec_stop():
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
-@app.get("/", include_in_schema=False)
-async def root():
-    return RedirectResponse(url="/static/index.html")
+if not HOSTED:
+    app.include_router(legacy)
+
+    @app.get("/", include_in_schema=False)
+    async def root():
+        return RedirectResponse(url="/static/index.html")
