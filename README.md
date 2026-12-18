@@ -106,10 +106,10 @@ The Developer Portal fields for each app, with `<id>` the app's id from the LTI 
 | Tool JWKS URL | `https://lti-test.partners.blackboard.com/t/<id>/jwks` |
 | Target Link URI | `https://lti-test.partners.blackboard.com/t/<id>/launch` |
 
-Prod will use `lti.partners.blackboard.com` in place of the test host. Create the placements in the
+Production uses `https://lti.partners.blackboard.com` in place of the test host, with the same paths. Create the placements in the
 Developer Portal as before, then synchronise them. The `/launch` redirect URL is needed for deep linking.
 
-The LTI Tester page is in the admin dashboard under **Tools > LTI Tester**. Who gets in:
+The LTI Tester page is in the admin dashboard at `admin.partners.blackboard.com` under **Tools > LTI Tester**. The Tools item is at the end of the menu. The test dashboard is `admin-test.partners.blackboard.com`. Who gets in:
 
 - Users in the Cognito group `lti_tester`, or in `super_admin`. A super admin sets the flag in the
   dashboard's **Access** dialog.
@@ -140,7 +140,8 @@ aws/serverless.sh logs test
 ```
 
 `delete` asks first. The DynamoDB table and the SSM secret stay. For prod, pass the admin pool's
-`COGNITO_ISSUER` and `COGNITO_CLIENT_ID`, then run `deploy prod`. The prod stack is not deployed yet.
+`COGNITO_ISSUER` and `COGNITO_CLIENT_ID`, then run `deploy prod`. The prod stack is `bb-lti-tester-prod`, deployed
+on 2026-12-18 at `lti.partners.blackboard.com` with the production admin pool.
 
 Local mode is unchanged. `./start.sh` with ngrok, `settings.json` and the single local tenant work as
 described above.

@@ -1,8 +1,9 @@
 # BB LTI Tester: shared and serverless
 
-Status: phases 1-4 done 2026-12-18. The test stack is live at `lti-test.partners.blackboard.com`
-and the admin page is on the test dashboard only. Phase 5 (testing) is next. Phase 6 (production)
-is not started: the prod stack is not deployed.
+Status: phases 1-4 and 6 done 2026-12-18. The test stack is live at `lti-test.partners.blackboard.com`.
+Production is live at `lti.partners.blackboard.com` (stack `bb-lti-tester-prod`, prod admin Cognito pool
+`us-east-1_yIYq45HQm`), and the LTI Tester page is under Tools in the production admin dashboard.
+Phase 5 (testing) is skipped for now.
 
 ## Goal
 
@@ -150,15 +151,15 @@ CloudFront distributions are deleted at the end.
    Done 2026-12-18 (commits ddc4445, aa20ecc, a83c7f2). The stack is `bb-lti-tester-test`, deployed
    with `aws/serverless.sh`. The origin secret is in SSM and the signing keys are in the table, so
    there is no HTTP API and no Parameter Store key. The viewer-request function (a83c7f2) makes the
-   rate limit per real client address, so a forged header cannot dodge it. Prod is not deployed. It
-   needs the prod Cognito pool id and client id (`COGNITO_ISSUER`, `COGNITO_CLIENT_ID`).
+   rate limit per real client address, so a forged header cannot dodge it. Prod needed the prod Cognito pool id and
+   client id (`COGNITO_ISSUER`, `COGNITO_CLIENT_ID`). Prod was deployed 2026-12-18 (phase 6).
 4. **Admin page.** `lti-tester` page and the "LTI tester" access flag, on
    admin-test.partners.blackboard.com first.
 
    Done 2026-12-18 on test only (platform commits 7720c18, 217f612, e871279, 218f1bc; tester
    commits 5a61731, 35e4d10). The management routes check the `lti_tester` or `super_admin` group
    (5a61731). The admin API refuses any caller with no super admin and no service group (218f1bc),
-   so users with neither now get 403. Not in production. See the platform's migration plan.
+   so users with neither now get 403. In production since 2026-12-18. See the platform's migration plan.
 5. **Test.** Two tenants with two Developer Portal apps against
    community-sandbox.blackboard.com: launch, deep linking (iframe and new window), AGS,
    roster CSV, and tenant isolation. Davey does the Blackboard LMS GUI steps. Security
@@ -166,8 +167,11 @@ CloudFront distributions are deleted at the end.
 6. **Production.** Deploy, add the migration plan entry, update the README, then delete the
    EC2 stack.
 
-   Migration plan entry added 2026-12-18 (platform repo, "The admin dashboard" section). Prod
-   is not deployed. Its steps are in that entry.
+   Done 2026-12-18. Stack `bb-lti-tester-prod` at `https://lti.partners.blackboard.com`, prod admin
+   Cognito pool `us-east-1_yIYq45HQm`. The migration plan entry is in the platform repo ("The admin
+   dashboard" section). Remaining: grant the `lti_tester` flag to the first users (super admin, Access
+   dialog); the live test in phase 5 (skipped to go to production); delete the old EC2 stack
+   `bb-lti-tester` (stopped, not deleted yet) after Davey's go.
 
 ## Notes for the DynamoDB store (phase 3)
 
