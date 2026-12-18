@@ -21,7 +21,7 @@ ROLES = "https://purl.imsglobal.org/spec/lti/claim/roles"
 def bearer(sub):
     now = int(time.time())
     tok = jwt.encode({"iss": ISS, "aud": "test-client-id", "sub": sub, "email": f"{sub}@example.com",
-                      "token_use": "id", "iat": now, "exp": now + 600}, KEY, algorithm="RS256", headers={"kid": "k1"})
+                      "token_use": "id", "cognito:groups": ["lti_tester"], "iat": now, "exp": now + 600}, KEY, algorithm="RS256", headers={"kid": "k1"})
     return {"Authorization": f"Bearer {tok}"}
 
 
