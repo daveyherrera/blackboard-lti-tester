@@ -302,16 +302,16 @@ def test_guard_rejects_missing_or_wrong_secret():
 
 
 def test_guard_sets_client_strips_secret_ignores_xff():
-    sent, seen = _call([("x-origin-verify", SECRET), ("cloudfront-viewer-address", "203.0.113.9:4711"),
+    sent, seen = _call([("x-origin-verify", SECRET), ("x-viewer-ip", "203.0.113.9"), ("cloudfront-viewer-address", "6.6.6.6:1"),
                         ("x-forwarded-for", "6.6.6.6")])
     assert sent[0]["status"] == 200
-    assert seen["scope"]["client"] == ("203.0.113.9", 4711)
+    assert seen["scope"]["client"] == ("203.0.113.9", 0)
     assert b"x-origin-verify" not in [k for k, _ in seen["scope"]["headers"]]
 
 
 def test_guard_ipv6_viewer_address():
-    _, seen = _call([("x-origin-verify", SECRET), ("cloudfront-viewer-address", "2001:db8::1:4711")])
-    assert seen["scope"]["client"] == ("2001:db8::1", 4711)
+    _, seen = _call([("x-origin-verify", SECRET), ("x-viewer-ip", "2001:db8::1")])
+    assert seen["scope"]["client"] == ("2001:db8::1", 0)
 
 
 def test_guard_refuses_short_secret():
@@ -333,9 +333,9 @@ def test_each_viewer_gets_its_own_rate_bucket_behind_the_guard():
     async def go():
         g = lh.OriginGuard(app, SECRET)
         async def send(m): pass
-        for viewer in ["198.51.100.1:1"] * 3 + ["198.51.100.2:9"]:
+        for viewer in ["198.51.100.1"] * 3 + ["198.51.100.2"]:
             scope = {"type": "http", "client": ("130.176.0.1", 443),   # the edge address, same for everyone
-                     "headers": [(b"x-origin-verify", SECRET.encode()), (b"cloudfront-viewer-address", viewer.encode())]}
+                     "headers": [(b"x-origin-verify", SECRET.encode()), (b"x-viewer-ip", viewer.encode())]}
             await g(scope, None, send)
     run(go())
     assert results["198.51.100.1"] == [True, True, False] and results["198.51.100.2"] == [True]
@@ -370,3 +370,11 @@ def test_bad_external_ids_are_not_found_and_never_reach_dynamodb(ds):
     if isinstance(ds.ddb, FakeDynamo):
         assert calls == []
     assert run(ds.get_launch("L1")) is not None   # real data untouched
+
+
+def test_guard_ignores_spoofed_cloudfront_viewer_address_and_bad_x_viewer_ip():
+    _, seen = _call([("x-origin-verify", SECRET), ("cloudfront-viewer-address", "6.6.6.6:1")])
+    assert seen["scope"]["client"] == ("10.0.0.1", 1)            # untouched: shared edge bucket
+    for bad in ("not-an-ip", "1.2.3.4:5", "", "1.2.3.4, 5.6.7.8"):
+        _, seen = _call([("x-origin-verify", SECRET), ("x-viewer-ip", bad)])
+        assert seen["scope"]["client"] == ("10.0.0.1", 1)

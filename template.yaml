@@ -153,8 +153,27 @@ Resources:
       - DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
         HostedZoneId: !Ref HostedZoneId
 
+  # Runs on every viewer request: overwrites X-Viewer-IP with the connection's address and removes headers a
+  # client could use to spoof the viewer address or the origin secret.
+  ViewerFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-viewer'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Set X-Viewer-IP, drop spoofable headers
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var h = event.request.headers;
+          delete h['cloudfront-viewer-address'];
+          delete h['x-origin-verify'];
+          h['x-viewer-ip'] = {value: event.viewer.ip};
+          return event.request;
+        }
+
   # Forward only what the app reads. Host is deliberately absent (the Function URL needs its own), and
-  # CloudFront-Viewer-Address is what lambda_handler.py trusts for the caller's address.
+  # X-Viewer-IP (set by ViewerFunction from the real connection) is what lambda_handler.py trusts for the caller's address.
   OriginRequestPolicy:
     Type: AWS::CloudFront::OriginRequestPolicy
     Properties:
@@ -164,7 +183,7 @@ Resources:
           HeaderBehavior: whitelist
           # At most 10 allowed. The admin token travels in X-Admin-Authorization (not Authorization).
           Headers: [Content-Type, Origin, X-Launch-Token, X-Admin-Authorization, Access-Control-Request-Method,
-                    Access-Control-Request-Headers, CloudFront-Viewer-Address]
+                    Access-Control-Request-Headers, X-Viewer-IP]
         CookiesConfig: {CookieBehavior: none}
         QueryStringsConfig: {QueryStringBehavior: all}
 
@@ -215,6 +234,8 @@ Resources:
           CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad     # Managed-CachingDisabled
           OriginRequestPolicyId: !Ref OriginRequestPolicy
           ResponseHeadersPolicyId: !Ref ResponseHeadersPolicy
+          FunctionAssociations:
+          - {EventType: viewer-request, FunctionARN: !GetAtt ViewerFunction.FunctionMetadata.FunctionARN}
         CacheBehaviors:
         - PathPattern: /static/*
           TargetOriginId: lambda
@@ -224,6 +245,8 @@ Resources:
           Compress: true
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6     # Managed-CachingOptimized
           ResponseHeadersPolicyId: !Ref ResponseHeadersPolicy
+          FunctionAssociations:
+          - {EventType: viewer-request, FunctionARN: !GetAtt ViewerFunction.FunctionMetadata.FunctionARN}
 
   DnsA:
     Type: AWS::Route53::RecordSet

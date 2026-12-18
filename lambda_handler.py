@@ -5,7 +5,8 @@ AWS Lambda entry point for the hosted LTI 1.3 tester (CloudFront -> Lambda Funct
   2. Wraps server.app in OriginGuard:
        - refuses (403, empty body) any request without the right X-Origin-Verify (env ORIGIN_VERIFY_SECRET),
          so only our CloudFront distribution can reach the Function URL;
-       - takes the client address from CloudFront-Viewer-Address (ip:port), never X-Forwarded-For;
+       - takes the client address from X-Viewer-IP, which a CloudFront viewer-request function sets from the real
+         connection (a client-sent value is overwritten there); never X-Forwarded-For or CloudFront-Viewer-Address;
        - removes X-Origin-Verify, so the app never sees the secret.
   3. `handler` is Mangum around that. lifespan="on" runs server.py's startup hook; a failure
      there is an error on every invocation instead of a half-started app.
@@ -16,21 +17,19 @@ no-op (TTL + in-code expiry do that work).
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import os
 
 _ORIGIN_HEADER = b"x-origin-verify"
-_VIEWER_HEADER = b"cloudfront-viewer-address"
+_VIEWER_HEADER = b"x-viewer-ip"
 
 
-def parse_viewer_address(value: str) -> tuple[str, int] | None:
-    """'203.0.113.9:4711' or '2001:db8::1:4711' -> (ip, port). None if it does not look like one."""
-    value = (value or "").strip()
-    if not value:
+def parse_viewer_ip(value: str) -> str | None:
+    """A bare IPv4/IPv6 address, or None."""
+    try:
+        return str(ipaddress.ip_address((value or "").strip()))
+    except ValueError:
         return None
-    host, sep, port = value.rpartition(":")
-    if not sep or not port.isdigit() or not host:
-        return None
-    return host.strip("[]"), int(port)
 
 
 class OriginGuard:
@@ -63,9 +62,9 @@ class OriginGuard:
             return
         scope = dict(scope)
         scope["headers"] = kept
-        addr = parse_viewer_address(viewer or "")
-        if addr:
-            scope["client"] = addr
+        ip = parse_viewer_ip(viewer or "")
+        if ip:
+            scope["client"] = (ip, 0)
         await self.app(scope, receive, send)
 
 
