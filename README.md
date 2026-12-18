@@ -15,7 +15,7 @@ A local LTI 1.3 tool tester for Blackboard Learn. Receives and inspects LTI laun
 - **In local mode the dashboard is local only.** The management API (`/api/...`, except the LTI endpoints) answers only a direct loopback client, with no proxy or ngrok forwarding headers, and a `Host` of `localhost` or `127.0.0.1`. Open the dashboard at **`http://localhost:8080`**. A dashboard served from elsewhere (GitHub Pages is an allowed browser origin) can still call the API, but only from the same machine, on `localhost:8080`.
 - **Launch tokens travel in the URL fragment.** After a launch the tester redirects to `/static/tool.html?launch=<id>#t=<token>`. A fragment never reaches server logs, Referer headers or ngrok. The server keeps only a SHA-256 hash of the token. A token is valid for **2 hours**. Callers other than the local dashboard send it as the `X-Launch-Token` header.
 - **Instructor-only routes check context roles only.** Institution and system roles never count. A route that needs an instructor accepts `Instructor`, `Administrator` or `TeachingAssistant` from the course context (1.3 membership claims, or the 1.1 `roles` parameter). The local dashboard is exempt.
-- **The Application Key is required for 1.3 launches.** Set **Client ID** (the Application Key from the Developer Portal) in Settings. Without it, every 1.3 launch fails validation with "Application Key (client_id) is not configured".
+- **The Application ID is required for 1.3 launches.** Set **Client ID** (the Application ID from the Developer Portal) in Settings. Without it, every 1.3 launch fails validation with "Application ID (client_id) is not configured in Settings".
 - **Service URLs come only from launch claims.** The AGS line item and line item lists come from the launch's AGS claim. A requested line item must be the claim's own `lineitem`, its `lineitems` URL, or one direct child of `lineitems`. The NRPS memberships URL comes from the NRPS claim, and follow-up pages must stay on its origin. Anything else answers 403 or 400.
 - **`/oidc-login` is rate limited.** 30 requests per minute per client address. The 31st answers `429`. The alias `/login` is limited the same way.
 
@@ -62,7 +62,7 @@ After saving, copy your **Client ID**.
 
 ### Step 3 — Configure this tool
 Open the dashboard → Settings. Enter:
-- **Client ID** (the Application Key) — from the Developer Portal. Required for 1.3 launches
+- **Client ID** (the Application ID) — from the Developer Portal. Required for 1.3 launches
 - **OIDC Auth URL** — `https://developer.blackboard.com/api/v1/gateway/oidcauth`
 - **Blackboard JWKS URL** — `https://developer.blackboard.com/api/v1/management/applications/keys`
 
@@ -97,17 +97,31 @@ A shared copy of the tester runs on AWS. Staff with the LTI tester access can re
 Developer Portal apps (LTI 1.3 only) and get their own URLs for each one. Launches, line items and
 logs are visible only to the app's owner. Nothing runs on your laptop, and there is no ngrok.
 
-The Developer Portal fields for each app, with `<id>` the app's id from the LTI Tester page:
+Start by giving the app a name only. Its URLs appear at once. The app is a draft until you add its Application ID,
+and the hosted tester refuses launches for a draft with 400. Copy the URLs into the Developer Portal in two groups,
+with `<id>` the app's id from the LTI Tester page.
+
+For the LTI tool:
 
 | Field | Value (test) |
 |---|---|
 | Login Initiation URL | `https://lti-test.partners.blackboard.com/t/<id>/oidc-login` |
-| Tool Redirect URL(s) | `https://lti-test.partners.blackboard.com/t/<id>/redirect`, `https://lti-test.partners.blackboard.com/t/<id>/launch` |
+| Tool Redirect URLs | `https://lti-test.partners.blackboard.com/t/<id>/redirect, https://lti-test.partners.blackboard.com/t/<id>/launch` (one comma-separated line) |
 | Tool JWKS URL | `https://lti-test.partners.blackboard.com/t/<id>/jwks` |
-| Target Link URI | `https://lti-test.partners.blackboard.com/t/<id>/launch` |
 
-Production uses `https://lti.partners.blackboard.com` in place of the test host, with the same paths. Create the placements in the
-Developer Portal as before, then synchronise them. The `/launch` redirect URL is needed for deep linking.
+For the placements:
+
+| Field | Value (test) |
+|---|---|
+| Target Link URI | `https://lti-test.partners.blackboard.com/t/<id>/launch` (also used for Deep Linking) |
+
+Then create the placements in the Developer Portal as before, synchronise them, and only then add the Application ID
+(and the Deployment ID, if you have one) on the LTI Tester page. The Application ID can be changed later, but not cleared.
+
+Production uses `https://lti.partners.blackboard.com` in place of the test host, with the same paths. The `/launch`
+redirect URL is needed for deep linking.
+
+The create-tenant API, `POST /api/tenants`, takes `client_id` (the Application ID) as optional. Without it the app is a draft.
 
 The LTI Tester page is in the admin dashboard at `admin.partners.blackboard.com` under **Tools > LTI Tester**. The Tools item is at the end of the menu. The test dashboard is `admin-test.partners.blackboard.com`. Who gets in:
 

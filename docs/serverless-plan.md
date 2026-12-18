@@ -89,7 +89,7 @@ Developer Portal:
 The `/launch` redirect URL is listed because Blackboard LMS rejects deep-linked items whose
 URL is not among the Tool Redirect URLs (and reports it as a deleted placement).
 
-The tenant record holds: owner (Cognito user), client ID (Application Key), allowed
+The tenant record holds: owner (Cognito user), client ID (Application ID; optional, a tenant without it is a draft), allowed
 deployment IDs, and the accepted issuers. Both `https://blackboard.com` and
 `https://developer.blackboard.com` are accepted by default, because SaaS 4001.9.0 sends the
 second one.
@@ -152,7 +152,8 @@ CloudFront distributions are deleted at the end.
    with `aws/serverless.sh`. The origin secret is in SSM and the signing keys are in the table, so
    there is no HTTP API and no Parameter Store key. The viewer-request function (a83c7f2) makes the
    rate limit per real client address, so a forged header cannot dodge it. Prod needed the prod Cognito pool id and
-   client id (`COGNITO_ISSUER`, `COGNITO_CLIENT_ID`). Prod was deployed 2026-12-18 (phase 6).
+   client id (`COGNITO_ISSUER`, `COGNITO_CLIENT_ID`). Prod was deployed 2026-12-18 (phase 6). On test only so far: draft apps
+   (name only, commit 30ac134); production needs a rebuild and deploy of the tester (`build prod`, `deploy prod`).
 4. **Admin page.** `lti-tester` page and the "LTI tester" access flag, on
    admin-test.partners.blackboard.com first.
 
