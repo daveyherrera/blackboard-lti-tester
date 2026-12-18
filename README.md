@@ -12,7 +12,7 @@ A local LTI 1.3 tool tester for Blackboard Learn. Receives and inspects LTI laun
 
 ## Security model
 
-- **The dashboard is local only.** The management API (`/api/...`, except the LTI endpoints) answers only a direct loopback client, with no proxy or ngrok forwarding headers, and a `Host` of `localhost` or `127.0.0.1`. Open the dashboard at **`http://localhost:8080`**. A dashboard served from elsewhere (GitHub Pages is an allowed browser origin) can still call the API, but only from the same machine, on `localhost:8080`.
+- **In local mode the dashboard is local only.** The management API (`/api/...`, except the LTI endpoints) answers only a direct loopback client, with no proxy or ngrok forwarding headers, and a `Host` of `localhost` or `127.0.0.1`. Open the dashboard at **`http://localhost:8080`**. A dashboard served from elsewhere (GitHub Pages is an allowed browser origin) can still call the API, but only from the same machine, on `localhost:8080`.
 - **Launch tokens travel in the URL fragment.** After a launch the tester redirects to `/static/tool.html?launch=<id>#t=<token>`. A fragment never reaches server logs, Referer headers or ngrok. The server keeps only a SHA-256 hash of the token. A token is valid for **2 hours**. Callers other than the local dashboard send it as the `X-Launch-Token` header.
 - **Instructor-only routes check context roles only.** Institution and system roles never count. A route that needs an instructor accepts `Instructor`, `Administrator` or `TeachingAssistant` from the course context (1.3 membership claims, or the 1.1 `roles` parameter). The local dashboard is exempt.
 - **The Application Key is required for 1.3 launches.** Set **Client ID** (the Application Key from the Developer Portal) in Settings. Without it, every 1.3 launch fails validation with "Application Key (client_id) is not configured".
@@ -90,6 +90,60 @@ In a course: **Edit content area → Build Content → LTI Tool**. Select your t
 | `/api/config` | GET | Current configuration |
 | `/api/config` | POST | Save configuration |
 | `/api/ngrok` | GET | Current ngrok public URL |
+
+## Hosted mode (shared, on AWS)
+
+A shared copy of the tester runs on AWS. Staff with the LTI tester access can register up to five
+Developer Portal apps (LTI 1.3 only) and get their own URLs for each one. Launches, line items and
+logs are visible only to the app's owner. Nothing runs on your laptop, and there is no ngrok.
+
+The Developer Portal fields for each app, with `<id>` the app's id from the LTI Tester page:
+
+| Field | Value (test) |
+|---|---|
+| Login Initiation URL | `https://lti-test.partners.blackboard.com/t/<id>/oidc-login` |
+| Tool Redirect URL(s) | `https://lti-test.partners.blackboard.com/t/<id>/redirect`, `https://lti-test.partners.blackboard.com/t/<id>/launch` |
+| Tool JWKS URL | `https://lti-test.partners.blackboard.com/t/<id>/jwks` |
+| Target Link URI | `https://lti-test.partners.blackboard.com/t/<id>/launch` |
+
+Prod will use `lti.partners.blackboard.com` in place of the test host. Create the placements in the
+Developer Portal as before, then synchronise them. The `/launch` redirect URL is needed for deep linking.
+
+The LTI Tester page is in the admin dashboard under **Tools > LTI Tester**. Who gets in:
+
+- Users in the Cognito group `lti_tester`, or in `super_admin`. A super admin sets the flag in the
+  dashboard's **Access** dialog.
+- Requests send the ID token in the `X-Admin-Authorization` header, because CloudFront does not forward `Authorization`.
+- Removing the flag takes effect when the ID token expires, up to 60 minutes later.
+
+Deploy from the repository root, on macOS, with the AWS CLI and SAM CLI installed. No Docker is needed.
+Run the commands one at a time, in this order:
+
+```bash
+aws/serverless.sh init-secrets test
+```
+
+```bash
+aws/serverless.sh build test
+```
+
+```bash
+aws/serverless.sh deploy test
+```
+
+```bash
+aws/serverless.sh status test
+```
+
+```bash
+aws/serverless.sh logs test
+```
+
+`delete` asks first. The DynamoDB table and the SSM secret stay. For prod, pass the admin pool's
+`COGNITO_ISSUER` and `COGNITO_CLIENT_ID`, then run `deploy prod`. The prod stack is not deployed yet.
+
+Local mode is unchanged. `./start.sh` with ngrok, `settings.json` and the single local tenant work as
+described above.
 
 ## LTI 1.1
 
