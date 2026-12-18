@@ -149,13 +149,12 @@ Resources:
     Type: AWS::CertificateManager::Certificate
     Properties:
       DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
-      # One hostname per app: <label>.<Host>. The wildcard shares the base name's validation CNAME.
+      # One hostname per app: <label>.<Host>. The wildcard shares the base name's validation CNAME, so only the base
+      # name is listed in DomainValidationOptions (listing both makes Route 53 reject a duplicate record).
       SubjectAlternativeNames: [!Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]]
       ValidationMethod: DNS
       DomainValidationOptions:
       - DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
-        HostedZoneId: !Ref HostedZoneId
-      - DomainName: !Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]
         HostedZoneId: !Ref HostedZoneId
 
   # Runs on every viewer request: overwrites X-Viewer-IP with the connection's address and removes headers a

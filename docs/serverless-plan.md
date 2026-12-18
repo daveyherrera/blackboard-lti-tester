@@ -89,7 +89,7 @@ Developer Portal:
 The `/launch` redirect URL is listed because Blackboard LMS rejects deep-linked items whose
 URL is not among the Tool Redirect URLs (and reports it as a deleted placement).
 
-The tenant record holds: owner (Cognito user), client ID (Application ID; optional, a tenant without it is a draft), allowed
+The tenant record holds: owner (Cognito user), client ID (Application ID; optional, a tenant without it is a draft), host label and its own hostname `<label>.lti.partners.blackboard.com` (one tool per domain in Blackboard LMS; on test only, commit after 7593171), allowed
 deployment IDs, and the accepted issuers. Both `https://blackboard.com` and
 `https://developer.blackboard.com` are accepted by default, because SaaS 4001.9.0 sends the
 second one.

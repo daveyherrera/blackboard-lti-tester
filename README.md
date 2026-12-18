@@ -99,27 +99,35 @@ logs are visible only to the app's owner. Nothing runs on your laptop, and there
 
 Start by giving the app a name only. Its URLs appear at once. The app is a draft until you add its Application ID,
 and the hosted tester refuses launches for a draft with 400. Copy the URLs into the Developer Portal in two groups,
-with `<id>` the app's id from the LTI Tester page.
+with `<label>` the app's host label from the LTI Tester page. Each app has its own hostname, because Blackboard LMS
+allows one tool per domain and refuses the shared host. The LTI Tester page shows Domain(s) first, so set it before the URLs.
+
+Domain(s): `<label>.lti-test.partners.blackboard.com`
 
 For the LTI tool:
 
 | Field | Value (test) |
 |---|---|
-| Login Initiation URL | `https://lti-test.partners.blackboard.com/t/<id>/oidc-login` |
-| Tool Redirect URLs | `https://lti-test.partners.blackboard.com/t/<id>/redirect, https://lti-test.partners.blackboard.com/t/<id>/launch` (one comma-separated line) |
-| Tool JWKS URL | `https://lti-test.partners.blackboard.com/t/<id>/jwks` |
+| Login Initiation URL | `https://<label>.lti-test.partners.blackboard.com/oidc-login` |
+| Tool Redirect URLs | `https://<label>.lti-test.partners.blackboard.com/redirect, https://<label>.lti-test.partners.blackboard.com/launch` (one comma-separated line) |
+| Tool JWKS URL | `https://<label>.lti-test.partners.blackboard.com/jwks` |
 
 For the placements:
 
 | Field | Value (test) |
 |---|---|
-| Target Link URI | `https://lti-test.partners.blackboard.com/t/<id>/launch` (also used for Deep Linking) |
+| Target Link URI | `https://<label>.lti-test.partners.blackboard.com/launch` (also used for Deep Linking) |
 
 Then create the placements in the Developer Portal as before, synchronise them, and only then add the Application ID
 (and the Deployment ID, if you have one) on the LTI Tester page. The Application ID can be changed later, but not cleared.
 
-Production uses `https://lti.partners.blackboard.com` in place of the test host, with the same paths. The `/launch`
-redirect URL is needed for deep linking.
+Production uses `<label>.lti.partners.blackboard.com` in place of `<label>.lti-test.partners.blackboard.com`, with the
+same paths. The `/launch` redirect URL is needed for deep linking. The old path URLs (`/t/<id>/...` on the base host)
+still work, but the base host cannot be a tool domain.
+
+Apps registered on the shared host before this change must be updated in the Developer Portal: Domain(s) set to
+`<label>.<base>` and the new URLs, then press Check again in the hub. This needs the Community Bridge B2 version 0.7.8
+installed on the site. Until then the hub refuses the new domain.
 
 The create-tenant API, `POST /api/tenants`, takes `client_id` (the Application ID) as optional. Without it the app is a draft.
 
