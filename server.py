@@ -941,7 +941,8 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,  # no cookies are used; the launch token is a header
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Launch-Token", "ngrok-skip-browser-warning", "Authorization"],
+    allow_headers=["Content-Type", "X-Launch-Token", "ngrok-skip-browser-warning", "Authorization",
+                   "X-Admin-Authorization"],
 )
 
 app.state.mode = MODE

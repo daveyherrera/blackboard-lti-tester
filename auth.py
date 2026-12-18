@@ -113,7 +113,9 @@ async def get_principal(request: Request) -> Optional[str]:
     if getattr(state, "mode", "local") != "hosted":
         check = getattr(state, "dashboard_check", None)
         return "local" if check is not None and check(request) else None
-    header = request.headers.get("authorization", "")
+    # X-Admin-Authorization first: CloudFront does not reliably forward Authorization to the origin,
+    # so the admin page sends the token in this header. Plain Authorization still works (API clients, tests).
+    header = request.headers.get("x-admin-authorization") or request.headers.get("authorization", "")
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer":
         return None

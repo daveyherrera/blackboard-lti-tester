@@ -162,9 +162,9 @@ Resources:
         Name: !Sub '${AWS::StackName}-origin'
         HeadersConfig:
           HeaderBehavior: whitelist
-          Headers: [Authorization, Content-Type, Origin, X-Launch-Token, Accept, Accept-Language, User-Agent,
-                    Referer, Access-Control-Request-Method, Access-Control-Request-Headers,
-                    CloudFront-Viewer-Address]
+          # At most 10 allowed. The admin token travels in X-Admin-Authorization (not Authorization).
+          Headers: [Content-Type, Origin, X-Launch-Token, X-Admin-Authorization, Access-Control-Request-Method,
+                    Access-Control-Request-Headers, CloudFront-Viewer-Address]
         CookiesConfig: {CookieBehavior: none}
         QueryStringsConfig: {QueryStringBehavior: all}
 

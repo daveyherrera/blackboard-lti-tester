@@ -142,3 +142,20 @@ def test_failed_jwks_fetch_is_not_retried_for_30_seconds(load_server, monkeypatc
     monkeypatch.setattr(auth.time, "time", lambda t=time.time: t() + 31)
     _get(c, _token())
     assert len(calls) == 2
+
+
+def test_x_admin_authorization_header_is_accepted_and_wins(client):
+    r = client.get("/api/tenants", headers={"X-Admin-Authorization": f"Bearer {_token()}"})
+    assert r.status_code == 200
+    # it takes precedence over a bad Authorization header; a bad one of its own is refused
+    r = client.get("/api/tenants", headers={"X-Admin-Authorization": f"Bearer {_token()}", "Authorization": "Bearer junk"})
+    assert r.status_code == 200
+    r = client.get("/api/tenants", headers={"X-Admin-Authorization": "Bearer junk", "Authorization": f"Bearer {_token()}"})
+    assert r.status_code == 401
+
+
+def test_cors_preflight_allows_x_admin_authorization(client):
+    r = client.options("/api/tenants", headers={
+        "Origin": "https://admin-test.partners.blackboard.com", "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "x-admin-authorization"})
+    assert r.status_code == 200 and "x-admin-authorization" in r.headers["access-control-allow-headers"].lower()
