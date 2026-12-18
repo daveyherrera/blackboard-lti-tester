@@ -37,8 +37,11 @@ class FakeDynamo:
                  ExpressionAttributeValues=None):
         cur = self.items.get(self._k(Item))
         if ConditionExpression:
-            assert ConditionExpression == "attribute_not_exists(pk) OR #t < :now"
-            if cur and not int(cur["ttl"]["N"]) < int(ExpressionAttributeValues[":now"]["N"]):
+            assert ConditionExpression in ("attribute_not_exists(pk) OR #t < :now", "attribute_not_exists(pk)")
+            if ConditionExpression == "attribute_not_exists(pk)":
+                if cur:
+                    raise CondFail()
+            elif cur and not int(cur["ttl"]["N"]) < int(ExpressionAttributeValues[":now"]["N"]):
                 raise CondFail()
         assert all(v for a in Item.values() for v in a.values()), "empty attribute value"
         self.items[self._k(Item)] = dict(Item)
@@ -378,3 +381,13 @@ def test_guard_ignores_spoofed_cloudfront_viewer_address_and_bad_x_viewer_ip():
     for bad in ("not-an-ip", "1.2.3.4:5", "", "1.2.3.4, 5.6.7.8"):
         _, seen = _call([("x-origin-verify", SECRET), ("x-viewer-ip", bad)])
         assert seen["scope"]["client"] == ("10.0.0.1", 1)
+
+
+def test_host_label_claim_resolve_and_release_with_tenant(ds):
+    run(ds.put_tenant({"id": "t1", "owner": "o", "host_label": "abc123", "created_at": 1}))
+    assert run(ds.claim_host_label("abc123", "t1")) is True
+    assert run(ds.claim_host_label("abc123", "t2")) is False
+    assert run(ds.get_host_label("abc123")) == "t1"
+    assert run(ds.get_host_label("nope")) is None and run(ds.get_host_label("BAD!")) is None
+    run(ds.delete_tenant("t1"))
+    assert run(ds.get_host_label("abc123")) is None

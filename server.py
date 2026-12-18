@@ -64,6 +64,18 @@ if HOSTED:
         "LTI_ADMIN_ORIGINS",
         "https://admin.partners.blackboard.com,https://admin-test.partners.blackboard.com").split(",") if o.strip()]
 
+# Hosted: every tenant gets its own hostname <label>.<base host> (Blackboard refuses two tools on one domain
+# or on a parent/sub of it). The base host keeps the management API, /static and the /t/<id>/... routes.
+BASE_HOST = ""
+_TENANT_HOST_RE = None
+if HOSTED:
+    BASE_HOST = (os.environ.get("LTI_BASE_HOST", "").strip().lower()
+                 or (urlsplit(PUBLIC_BACKEND_URL).hostname or "").lower())
+    _TENANT_HOST_RE = re.compile(rf"^([a-z0-9]{{1,63}})\.{re.escape(BASE_HOST)}$")
+HOST_LABEL_LEN = 12
+# Root paths a tenant host serves for its own tenant (rewritten to /t/<id><path>)
+TENANT_HOST_PATHS = ("/oidc-login", "/login", "/redirect", "/launch", "/jwks")
+
 LOCAL_TENANT_ID = "local"
 MAX_TENANTS_PER_OWNER = 5
 ALLOWED_ISSUERS = ("https://developer.blackboard.com", "https://blackboard.com")
@@ -493,9 +505,15 @@ def new_launch_token() -> tuple[str, str]:
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 
-def launch_redirect_url(launch_id: str, token: str, suffix: str = "") -> str:
+def request_base(request: Optional[Request]) -> str:
+    """https://<label>.<base> when the request arrived on a tenant host, else the public base URL."""
+    label = request.scope.get("lti_tenant_host") if request is not None else None
+    return f"https://{label}.{BASE_HOST}" if label else PUBLIC_BACKEND_URL
+
+
+def launch_redirect_url(launch_id: str, token: str, suffix: str = "", base: str = "") -> str:
     # The token travels in the fragment so it never reaches server logs, Referer headers or ngrok
-    return f"{PUBLIC_BACKEND_URL}/static/tool.html?launch={launch_id}{suffix}#t={token}"
+    return f"{base or PUBLIC_BACKEND_URL}/static/tool.html?launch={launch_id}{suffix}#t={token}"
 
 
 def public_launch(launch: dict) -> dict:
@@ -566,9 +584,28 @@ async def public_base() -> str:
     return (await get_ngrok_url()) or PUBLIC_BACKEND_URL
 
 
-def tenant_urls(base: str, tenant_id: str) -> dict:
+def tenant_urls(base: str, tenant_id: str, host_label: str = "") -> dict:
     """What an owner pastes into the Developer Portal. /launch is a Tool Redirect URL too, because
-    Blackboard rejects deep-linked items whose URL is not in that list."""
+    Blackboard rejects deep-linked items whose URL is not in that list.
+    A hosted tenant with a host_label gets its own hostname (root paths, plus "domain"); without one,
+    the /t/<id>/... URLs on the base host."""
+    if HOSTED and host_label:
+        domain = f"{host_label}.{BASE_HOST}"
+        root = f"https://{domain}"
+        return {
+            "domain": domain,
+            "login_initiation": f"{root}/oidc-login",
+            "redirect_urls": [f"{root}/redirect", f"{root}/launch"],
+            "jwks": f"{root}/jwks",
+            "target_link_uri": f"{root}/launch",
+            "tool": {
+                "domain": domain,
+                "login_initiation": f"{root}/oidc-login",
+                "redirect_urls": [f"{root}/redirect", f"{root}/launch"],
+                "jwks": f"{root}/jwks",
+            },
+            "placement": {"target_link_uri": f"{root}/launch"},
+        }
     root = f"{base}/t/{tenant_id}"
     return {
         "login_initiation": f"{root}/oidc-login",
@@ -953,6 +990,51 @@ app.add_middleware(
                    "X-Admin-Authorization"],
 )
 
+class TenantHostRouter:
+    """Hosted only. CloudFront's viewer function sets X-Viewer-Host from the real Host header.
+    Base host: unchanged. <label>.<base host>: the root paths in TENANT_HOST_PATHS act for that label's tenant
+    (rewritten to /t/<id><path>); management (/api/tenants*) and /t/... are 404 there; /static and the
+    launch-token APIs the tool page calls work as on the base host. Any other host is 404. No header at all
+    (static assets do not forward it) is treated as the base host: the origin secret already proves the
+    request came through our CloudFront."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def _not_found(self, send):
+        body = b"Not found"
+        await send({"type": "http.response.start", "status": 404,
+                    "headers": [(b"content-type", b"text/plain"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        host = None
+        for name, value in scope.get("headers", []):
+            if name == b"x-viewer-host":
+                host = value.decode("latin-1").strip().lower()
+        if host is None or host == BASE_HOST:
+            return await self.app(scope, receive, send)
+        m = _TENANT_HOST_RE.match(host)
+        if not m:
+            return await self._not_found(send)
+        label = m.group(1)
+        tid = await store.get_host_label(label)
+        path = scope.get("path", "")
+        if not tid or path.startswith("/api/tenants") or path == "/t" or path.startswith("/t/"):
+            return await self._not_found(send)
+        scope = dict(scope)
+        scope["lti_tenant_host"] = label
+        if path in TENANT_HOST_PATHS:
+            scope["path"] = f"/t/{tid}{path}"
+            scope["raw_path"] = scope["path"].encode()
+        await self.app(scope, receive, send)
+
+
+if HOSTED:
+    app.add_middleware(TenantHostRouter)
+
 app.state.mode = MODE
 app.state.dashboard_check = is_dashboard_request
 
@@ -1020,7 +1102,10 @@ async def _oidc_login(request: Request, tenant: dict, params, redirect_path: str
         "tenant_id": tenant["id"],
     }, STATE_TTL)
 
-    redirect_uri = f"{PUBLIC_BACKEND_URL}{redirect_path}"
+    if request.scope.get("lti_tenant_host"):
+        redirect_uri = f"{request_base(request)}/redirect"   # the tenant's own hostname: the path is root-level
+    else:
+        redirect_uri = f"{PUBLIC_BACKEND_URL}{redirect_path}"
 
     auth_params = {
         "response_type": "id_token",
@@ -1106,7 +1191,7 @@ async def _lti_redirect(request: Request, tenant: dict, id_token: str, state: st
         }
         await store.add_launch(tid, launch)
         return RedirectResponse(
-            url=launch_redirect_url(launch_id, token, "&error=invalid_state"),
+            url=launch_redirect_url(launch_id, token, "&error=invalid_state", request_base(request)),
             status_code=302,
         )
 
@@ -1173,7 +1258,7 @@ async def _lti_redirect(request: Request, tenant: dict, id_token: str, state: st
     await store.add_launch(tid, launch)
 
     suffix = "" if is_valid else "&error=validation_failed"
-    return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix), status_code=302)
+    return RedirectResponse(url=launch_redirect_url(launch_id, token, suffix, request_base(request)), status_code=302)
 
 
 # Per-tenant public routes (hosted and local)
@@ -1366,7 +1451,9 @@ async def api_launch_detail(request: Request, launch_id: str):
     out = public_launch(launch)
     if launch.get("tenant_id") != LOCAL_TENANT_ID:
         # the tool page's default deep-link Target Link URI: one of the tenant's Tool Redirect URLs
-        out["tenant_launch_url"] = tenant_urls(PUBLIC_BACKEND_URL, launch["tenant_id"])["target_link_uri"]
+        t = await load_tenant(launch["tenant_id"])
+        out["tenant_launch_url"] = tenant_urls(PUBLIC_BACKEND_URL, launch["tenant_id"],
+                                               (t or {}).get("host_label", ""))["target_link_uri"]
     return out
 
 
@@ -1886,8 +1973,27 @@ async def _read_json(request: Request):
         raise HTTPException(status_code=400, detail="Body must be JSON")
 
 
+def new_host_label() -> str:
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    return "".join(secrets.choice(alphabet) for _ in range(HOST_LABEL_LEN))
+
+
+async def ensure_host_label(tenant: dict) -> dict:
+    """Hosted tenants get a unique hostname label (created on POST, backfilled on the owner's next list/get)."""
+    if not HOSTED or tenant.get("builtin") or tenant.get("host_label"):
+        return tenant
+    for _ in range(10):
+        label = new_host_label()
+        if await store.claim_host_label(label, tenant["id"]):
+            tenant["host_label"] = label
+            await store.put_tenant(tenant)
+            return tenant
+    raise HTTPException(status_code=503, detail="Could not allocate a hostname, try again")
+
+
 async def _tenant_view(tenant: dict) -> dict:
-    return {**public_tenant(tenant), "urls": tenant_urls(await public_base(), tenant["id"])}
+    await ensure_host_label(tenant)
+    return {**public_tenant(tenant), "urls": tenant_urls(await public_base(), tenant["id"], tenant.get("host_label", ""))}
 
 
 @app.get("/api/tenants")
@@ -1950,7 +2056,7 @@ async def api_tenant_status(tid: str, principal: str = Depends(require_principal
         "config_complete": bool(tenant.get("client_id") and tenant.get("oidc_auth_url") and tenant.get("jwks_url")),
         "launch_count": await store.count_launches(tid),
         "exchange_count": await store.count_exchanges(tid),
-        "registration_urls": tenant_urls(await public_base(), tid),
+        "registration_urls": tenant_urls(await public_base(), tid, (await ensure_host_label(tenant)).get("host_label", "")),
     }
 
 

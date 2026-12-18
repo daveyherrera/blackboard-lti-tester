@@ -60,11 +60,12 @@ def test_create_returns_random_id_and_url_set(env):
     t = mk(env, "A", label="my app")
     assert len(t["id"]) >= 12 and "my" not in t["id"]
     u = t["urls"]
-    base = "https://lti.example.test"
-    assert u["login_initiation"] == f"{base}/t/{t['id']}/oidc-login"
-    assert u["redirect_urls"] == [f"{base}/t/{t['id']}/redirect", f"{base}/t/{t['id']}/launch"]
-    assert u["target_link_uri"] == f"{base}/t/{t['id']}/launch" and u["target_link_uri"] in u["redirect_urls"]
-    assert u["jwks"] == f"{base}/t/{t['id']}/jwks"
+    d = u["domain"]
+    assert d.endswith(".lti.example.test")
+    assert u["login_initiation"] == f"https://{d}/oidc-login"
+    assert u["redirect_urls"] == [f"https://{d}/redirect", f"https://{d}/launch"]
+    assert u["target_link_uri"] == f"https://{d}/launch" and u["target_link_uri"] in u["redirect_urls"]
+    assert u["jwks"] == f"https://{d}/jwks"
     assert t["issuers"] == ["https://developer.blackboard.com", "https://blackboard.com"]
 
 
@@ -135,7 +136,7 @@ def test_status_counts_and_urls(env):
     add_launch(env.s, t["id"])
     st = env.get(f"/api/tenants/{t['id']}/status", headers=bearer("A")).json()
     assert st["launch_count"] == 1 and st["exchange_count"] == 0 and st["config_complete"] is True
-    assert st["registration_urls"]["jwks"].endswith(f"/t/{t['id']}/jwks")
+    assert st["registration_urls"]["jwks"] == t["urls"]["jwks"]
 
 
 def test_oidc_login_uses_tenant_client_id_and_redirect(env):
@@ -370,8 +371,8 @@ def test_draft_tenant_lifecycle(env):
     assert r.status_code == 201
     t = r.json()
     assert t["draft"] is True and t["client_id"] == ""
-    assert t["urls"]["tool"]["jwks"].endswith(f"/t/{t['id']}/jwks")
-    assert t["urls"]["placement"]["target_link_uri"].endswith(f"/t/{t['id']}/launch")
+    assert t["urls"]["tool"]["jwks"].endswith("/jwks")
+    assert t["urls"]["placement"]["target_link_uri"].endswith("/launch")
     # a draft never starts a login
     r = env.get(f"/t/{t['id']}/oidc-login?login_hint=h&target_link_uri=x", follow_redirects=False)
     assert r.status_code == 400 and "no Application ID" in r.text and "location" not in r.headers
@@ -391,3 +392,73 @@ def test_drafts_count_toward_cap_and_bad_id_on_create(env):
         assert env.post("/api/tenants", json={"label": str(i)}, headers=bearer("A")).status_code == 201
     assert env.post("/api/tenants", json={"label": "6"}, headers=bearer("A")).status_code == 409
     assert env.post("/api/tenants", json={"label": "x", "client_id": "bad"}, headers=bearer("B")).status_code == 422
+
+
+# ── per-tenant hostnames ──────────────────────────────────────────────────────
+
+BASE = "lti.example.test"
+
+
+def vh(host):
+    return {"x-viewer-host": host}
+
+
+def test_tenant_gets_label_urls_and_pointer(env):
+    t = mk(env, "A")
+    label = t["urls"]["domain"].split(".")[0]
+    assert len(label) == 12 and label.isalnum() and label == label.lower()
+    d = f"{label}.{BASE}"
+    u = t["urls"]
+    assert u["domain"] == d and u["tool"]["domain"] == d
+    assert u["login_initiation"] == f"https://{d}/oidc-login"
+    assert u["redirect_urls"] == [f"https://{d}/redirect", f"https://{d}/launch"]
+    assert u["jwks"] == f"https://{d}/jwks" and u["target_link_uri"] == f"https://{d}/launch"
+    assert u["tool"]["redirect_urls"] == u["redirect_urls"] and u["placement"] == {"target_link_uri": f"https://{d}/launch"}
+    assert asyncio.run(env.s.store.get_host_label(label)) == t["id"]
+
+
+def test_tenant_host_routes_for_its_tenant(env):
+    t = mk(env, "A", client_id="client-aaaa-1")
+    d = t["urls"]["domain"]
+    r = env.get("/oidc-login?login_hint=h&target_link_uri=x", headers=vh(d), follow_redirects=False)
+    assert r.status_code == 302
+    q = parse_qs(urlsplit(r.headers["location"]).query)
+    assert q["client_id"] == ["client-aaaa-1"] and q["redirect_uri"] == [f"https://{d}/redirect"]
+    assert env.get("/jwks", headers=vh(d)).json()["keys"]
+    assert env.get("/launch", headers=vh(d)).status_code == 200
+    assert env.get("/static/tool.html", headers=vh(d)).status_code == 200
+    # management and path routes are not served on a tenant host
+    assert env.get("/api/tenants", headers={**bearer("A"), **vh(d)}).status_code == 404
+    assert env.get(f"/t/{t['id']}/jwks", headers=vh(d)).status_code == 404
+
+
+def test_unknown_label_and_bogus_host_are_404(env):
+    mk(env, "A")
+    assert env.get("/oidc-login", headers=vh(f"zzzzzzzzzzzz.{BASE}")).status_code == 404
+    for h in ("evil.example.com", f"a.b.{BASE}", f"x{BASE}", f"-.{BASE}"):
+        assert env.get("/static/tool.html", headers=vh(h)).status_code == 404
+    # base host still serves management and path URLs
+    assert env.get("/api/tenants", headers={**bearer("A"), **vh(BASE)}).status_code == 200
+
+
+def test_path_urls_still_work_on_base_host(env):
+    t = mk(env, "A", client_id="client-aaaa-1")
+    r = env.get(f"/t/{t['id']}/oidc-login?login_hint=h&target_link_uri=x", headers=vh(BASE), follow_redirects=False)
+    assert r.status_code == 302
+    q = parse_qs(urlsplit(r.headers["location"]).query)
+    assert q["redirect_uri"] == [f"https://{BASE}/t/{t['id']}/redirect"]
+
+
+def test_label_backfill_and_delete_removes_pointer(env):
+    t = mk(env, "A")
+    rec = asyncio.run(env.s.store.get_tenant(t["id"]))
+    old = rec.pop("host_label")
+    asyncio.run(env.s.store.release_host_label(old))
+    asyncio.run(env.s.store.put_tenant(rec))
+    assert asyncio.run(env.s.store.get_host_label(old)) is None
+    got = env.get(f"/api/tenants/{t['id']}", headers=bearer("A")).json()
+    label = got["urls"]["domain"].split(".")[0]
+    assert asyncio.run(env.s.store.get_host_label(label)) == t["id"]
+    assert env.get("/api/tenants", headers=bearer("A")).json()["tenants"][0]["urls"]["domain"] == got["urls"]["domain"]
+    assert env.delete(f"/api/tenants/{t['id']}", headers=bearer("A")).status_code == 200
+    assert asyncio.run(env.s.store.get_host_label(label)) is None

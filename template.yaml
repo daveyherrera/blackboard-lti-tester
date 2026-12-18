@@ -100,6 +100,7 @@ Resources:
           LTI_PUBLIC_BASE_URL: !Sub
           - 'https://${Host}'
           - Host: !FindInMap [EnvConfig, !Ref Env, Host]
+          LTI_BASE_HOST: !FindInMap [EnvConfig, !Ref Env, Host]
           LTI_ADMIN_ORIGINS: !FindInMap [EnvConfig, !Ref Env, AdminOrigin]
           COGNITO_ISSUER: !Ref CognitoIssuer
           COGNITO_CLIENT_ID: !Ref CognitoClientId
@@ -148,9 +149,13 @@ Resources:
     Type: AWS::CertificateManager::Certificate
     Properties:
       DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
+      # One hostname per app: <label>.<Host>. The wildcard shares the base name's validation CNAME.
+      SubjectAlternativeNames: [!Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]]
       ValidationMethod: DNS
       DomainValidationOptions:
       - DomainName: !FindInMap [EnvConfig, !Ref Env, Host]
+        HostedZoneId: !Ref HostedZoneId
+      - DomainName: !Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]
         HostedZoneId: !Ref HostedZoneId
 
   # Runs on every viewer request: overwrites X-Viewer-IP with the connection's address and removes headers a
@@ -161,7 +166,7 @@ Resources:
       Name: !Sub '${AWS::StackName}-viewer'
       AutoPublish: true
       FunctionConfig:
-        Comment: Set X-Viewer-IP, drop spoofable headers
+        Comment: Set X-Viewer-IP and X-Viewer-Host, drop spoofable headers
         Runtime: cloudfront-js-2.0
       FunctionCode: |
         function handler(event) {
@@ -169,6 +174,8 @@ Resources:
           delete h['cloudfront-viewer-address'];
           delete h['x-origin-verify'];
           h['x-viewer-ip'] = {value: event.viewer.ip};
+          delete h['x-viewer-host'];
+          h['x-viewer-host'] = {value: h.host.value.toLowerCase()};
           return event.request;
         }
 
@@ -183,7 +190,7 @@ Resources:
           HeaderBehavior: whitelist
           # At most 10 allowed. The admin token travels in X-Admin-Authorization (not Authorization).
           Headers: [Content-Type, Origin, X-Launch-Token, X-Admin-Authorization, Access-Control-Request-Method,
-                    Access-Control-Request-Headers, X-Viewer-IP]
+                    Access-Control-Request-Headers, X-Viewer-IP, X-Viewer-Host]
         CookiesConfig: {CookieBehavior: none}
         QueryStringsConfig: {QueryStringBehavior: all}
 
@@ -211,7 +218,9 @@ Resources:
         PriceClass: PriceClass_100
         HttpVersion: http2and3
         IPV6Enabled: true
-        Aliases: [!FindInMap [EnvConfig, !Ref Env, Host]]
+        Aliases:
+        - !FindInMap [EnvConfig, !Ref Env, Host]
+        - !Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]
         ViewerCertificate:
           AcmCertificateArn: !Ref Certificate
           SslSupportMethod: sni-only
@@ -260,6 +269,20 @@ Resources:
     Properties:
       HostedZoneId: !Ref HostedZoneId
       Name: !FindInMap [EnvConfig, !Ref Env, Host]
+      Type: AAAA
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+  DnsWildA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]
+      Type: A
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+  DnsWildAaaa:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub ['*.${Host}', {Host: !FindInMap [EnvConfig, !Ref Env, Host]}]
       Type: AAAA
       AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
 

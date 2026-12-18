@@ -7,6 +7,7 @@ TTL deletes lag by up to 48 hours, so every read checks expiry in code. Nothing 
 Item layout (pk / sk):
   tenant key T#<tid> / KEY                     pem (the tenant's private signing key); removed with the tenant
   tenant    T#<tid>  / META                    gsi1pk=OWN#<owner>, gsi1sk=T#<tid>; no ttl
+  host label H#<label> / H                     tid; label -> tenant pointer (per-tenant hostname); removed with the tenant
   state     S#<state> / S                      tenant_id, expires_at, data; ttl = expiry + 60
   state ref T#<tid>  / ST#<state>              lets delete_tenant find pending states without a Scan
   launch    T#<tid>  / L#<inverted ms>#<id>    newest first; id, data; ttl 24 h
@@ -43,6 +44,7 @@ _INV = 10 ** 13                 # inverted-timestamp base: sk sorts newest first
 
 
 _ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,128}")
+_LABEL_RE = re.compile(r"[a-z0-9]{1,63}")
 
 
 def _valid(*ids) -> bool:
@@ -210,9 +212,36 @@ class DynamoStore(Store):
         tenants = [json.loads(i["data"]["S"]) for i in items]
         return sorted(tenants, key=lambda t: t.get("created_at", 0))
 
+    async def claim_host_label(self, label: str, tenant_id: str) -> bool:
+        if not (isinstance(label, str) and _LABEL_RE.fullmatch(label)):
+            raise ValueError("invalid label")
+        _need(tenant_id)
+        try:
+            await self._call("put_item", Item={"pk": _s(f"H#{label}"), "sk": _s("H"), "tid": _s(tenant_id)},
+                             ConditionExpression="attribute_not_exists(pk)")
+            return True
+        except Exception as e:
+            if _is_conditional_failure(e):
+                return False
+            raise
+
+    async def get_host_label(self, label: str) -> Optional[str]:
+        if not (isinstance(label, str) and _LABEL_RE.fullmatch(label)):
+            return None
+        r = await self._call("get_item", Key={"pk": _s(f"H#{label}"), "sk": _s("H")}, ConsistentRead=True)
+        item = r.get("Item")
+        return item["tid"]["S"] if item else None
+
+    async def release_host_label(self, label: str) -> None:
+        if isinstance(label, str) and _LABEL_RE.fullmatch(label):
+            await self._call("delete_item", Key={"pk": _s(f"H#{label}"), "sk": _s("H")})
+
     async def delete_tenant(self, tenant_id: str) -> None:
         if not _valid(tenant_id):
             return None
+        meta = await self.get_tenant(tenant_id)
+        if meta and meta.get("host_label"):
+            await self.release_host_label(meta["host_label"])
         pk = f"T#{tenant_id}"
         items = await self._query(pk, projection=_KEYS_PROJ)
         keys: list[tuple[str, str]] = []

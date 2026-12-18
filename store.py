@@ -54,6 +54,17 @@ class Store(ABC):
         """Remove the tenant and all of its launches, exchanges, tokens, pending states and signing key."""
 
     @abstractmethod
+    async def claim_host_label(self, label: str, tenant_id: str) -> bool:
+        """Reserve a per-tenant hostname label for a tenant. False when the label is already taken."""
+
+    @abstractmethod
+    async def get_host_label(self, label: str) -> Optional[str]:
+        """The tenant id a hostname label resolves to, or None."""
+
+    @abstractmethod
+    async def release_host_label(self, label: str) -> None: ...
+
+    @abstractmethod
     async def put_tenant_key(self, tenant_id: str, private_pem: str) -> None:
         """The tenant's own RSA signing key (PEM). Never returned by any API."""
 
@@ -141,6 +152,7 @@ class LocalStore(Store):
         self.settings_file = Path(settings_file)
         self._tenants: dict[str, dict] = {}
         self._tenant_keys: dict[str, str] = {}
+        self._host_labels: dict[str, str] = {}               # hostname label -> tenant id
         self._states: dict[tuple, tuple[float, dict]] = {}   # (tenant, state) -> (expires_at, data)
         self._launches: dict[str, list[dict]] = {}           # tenant -> newest first
         self._exchanges: dict[str, list[dict]] = {}
@@ -177,8 +189,22 @@ class LocalStore(Store):
         return sorted((dict(t) for t in self._tenants.values() if t.get("owner") == owner),
                       key=lambda t: t.get("created_at", 0))
 
+    async def claim_host_label(self, label, tenant_id):
+        if label in self._host_labels:
+            return False
+        self._host_labels[label] = tenant_id
+        return True
+
+    async def get_host_label(self, label):
+        return self._host_labels.get(label)
+
+    async def release_host_label(self, label):
+        self._host_labels.pop(label, None)
+
     async def delete_tenant(self, tenant_id):
         self._tenants.pop(tenant_id, None)
+        for k in [k for k, v in self._host_labels.items() if v == tenant_id]:
+            self._host_labels.pop(k, None)
         self._tenant_keys.pop(tenant_id, None)
         self._launches.pop(tenant_id, None)
         self._exchanges.pop(tenant_id, None)
