@@ -108,7 +108,7 @@ def test_cap_of_five_per_owner(env):
 
 
 @pytest.mark.parametrize("body", [
-    {"client_id": "short"}, {"client_id": "has space in it"}, {"client_id": "x" * 200}, {},
+    {"client_id": "short"}, {"client_id": "has space in it"}, {"client_id": "x" * 200},
     {"client_id": "client-abc-1", "label": "x" * 81},
     {"client_id": "client-abc-1", "issuers": ["https://evil.example"]},
     {"client_id": "client-abc-1", "issuers": []},
@@ -363,3 +363,31 @@ def test_local_tenant_jwks_and_global_jwks_match(load_server, tmp_path, monkeypa
     with TestClient(s.app, base_url="http://localhost:8080", client=("127.0.0.1", 5)) as c:
         g = c.get("/jwks").json()
         assert c.get("/t/local/jwks").json() == g and g["keys"][0]["kid"] == "lti-tester-key-1"
+
+
+def test_draft_tenant_lifecycle(env):
+    r = env.post("/api/tenants", json={"label": "draft app"}, headers=bearer("A"))
+    assert r.status_code == 201
+    t = r.json()
+    assert t["draft"] is True and t["client_id"] == ""
+    assert t["urls"]["tool"]["jwks"].endswith(f"/t/{t['id']}/jwks")
+    assert t["urls"]["placement"]["target_link_uri"].endswith(f"/t/{t['id']}/launch")
+    # a draft never starts a login
+    r = env.get(f"/t/{t['id']}/oidc-login?login_hint=h&target_link_uri=x", follow_redirects=False)
+    assert r.status_code == 400 and "no Application ID" in r.text and "location" not in r.headers
+    assert asyncio.run(env.s.store.count_exchanges(t["id"])) == 0
+    # empty on a draft is a no-op; bad id is 422
+    assert env.put(f"/api/tenants/{t['id']}", json={"client_id": ""}, headers=bearer("A")).json()["draft"] is True
+    assert env.put(f"/api/tenants/{t['id']}", json={"client_id": "short"}, headers=bearer("A")).status_code == 422
+    r = env.put(f"/api/tenants/{t['id']}", json={"client_id": "client-new-123"}, headers=bearer("A"))
+    assert r.status_code == 200 and r.json()["draft"] is False
+    assert env.get(f"/t/{t['id']}/oidc-login?login_hint=h&target_link_uri=x", follow_redirects=False).status_code == 302
+    # once set it cannot be cleared
+    assert env.put(f"/api/tenants/{t['id']}", json={"client_id": ""}, headers=bearer("A")).status_code == 422
+
+
+def test_drafts_count_toward_cap_and_bad_id_on_create(env):
+    for i in range(5):
+        assert env.post("/api/tenants", json={"label": str(i)}, headers=bearer("A")).status_code == 201
+    assert env.post("/api/tenants", json={"label": "6"}, headers=bearer("A")).status_code == 409
+    assert env.post("/api/tenants", json={"label": "x", "client_id": "bad"}, headers=bearer("B")).status_code == 422

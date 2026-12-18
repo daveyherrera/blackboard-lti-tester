@@ -436,7 +436,7 @@ async def get_service_token(
     Returns (access_token, exchange_id_or_None_if_cached).
     """
     scope_str = " ".join(sorted(scopes))
-    # keyed by client id as well, so editing a tenant's Application Key never reuses the old key's token
+    # keyed by client id as well, so editing a tenant's Application ID never reuses the old key's token
     cache_key = f'{tenant.get("client_id", "")} {scope_str}'
     cached = await store.get_token(tenant["id"], cache_key)
     if cached and time.time() < cached["expires_at"] - 30:
@@ -575,12 +575,20 @@ def tenant_urls(base: str, tenant_id: str) -> dict:
         "redirect_urls": [f"{root}/redirect", f"{root}/launch"],
         "jwks": f"{root}/jwks",
         "target_link_uri": f"{root}/launch",
+        # Grouped for the UI: what goes in the LTI tool registration vs. in each placement
+        "tool": {
+            "login_initiation": f"{root}/oidc-login",
+            "redirect_urls": [f"{root}/redirect", f"{root}/launch"],
+            "jwks": f"{root}/jwks",
+        },
+        "placement": {"target_link_uri": f"{root}/launch"},
     }
 
 
 def public_tenant(tenant: dict) -> dict:
     return {k: tenant.get(k) for k in ("id", "label", "client_id", "deployment_id", "issuers", "created_at")} | {
         "builtin": bool(tenant.get("builtin")),
+        "draft": not tenant.get("client_id"),   # no Application ID yet: URLs can be registered, launches are refused
     }
 
 
@@ -715,7 +723,7 @@ async def validate_lti_jwt(
 
     client_id = tenant.get("client_id", "")
     if not client_id:
-        return False, {}, "Invalid audience — Application Key (client_id) is not configured in Settings"
+        return False, {}, "Invalid audience — Application ID (client_id) is not configured in Settings"
 
     kid = header.get("kid")
     alg = header.get("alg", "RS256")
@@ -767,7 +775,7 @@ async def validate_lti_jwt(
 
     aud = payload.get("aud")
     if (isinstance(aud, list) and len(aud) > 1 or payload.get("azp") is not None) and payload.get("azp") != client_id:
-        return False, payload, "Invalid azp — authorized party does not match the configured Application Key"
+        return False, payload, "Invalid azp — authorized party does not match the configured Application ID"
 
     lti_version = payload.get("https://purl.imsglobal.org/spec/lti/claim/version")
     if lti_version != "1.3.0":
@@ -985,6 +993,11 @@ async def _oidc_login(request: Request, tenant: dict, params, redirect_path: str
     # tenant always uses its own, so a request cannot pick another registration.
     if HOSTED:
         client_id = tenant.get("client_id", "")
+        if not client_id:   # draft tenant: never start a login or write state
+            return HTMLResponse(
+                "<h2>This app has no Application ID yet. Add it on the LTI Tester page in the admin dashboard.</h2>",
+                status_code=400,
+            )
     else:
         client_id = p.get("client_id") or tenant.get("client_id", "")
 
@@ -1827,18 +1840,27 @@ def _clean_text(value, what: str, max_len: int) -> str:
     return value
 
 
-def validate_tenant_input(body, *, creating: bool) -> dict:
-    """Checked, cleaned fields from a create/update body. Unknown keys are ignored (never stored)."""
+def validate_tenant_input(body, *, creating: bool, current_client_id: str = "") -> dict:
+    """Checked, cleaned fields from a create/update body. Unknown keys are ignored (never stored).
+    client_id is optional on create (missing/empty = draft, stored as ""). When non-empty it must match
+    _CLIENT_ID_RE. On update an empty client_id is a no-op for a draft tenant (current_client_id == "")
+    and a 422 otherwise: once set it can be changed but not cleared."""
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="Body must be a JSON object")
     out: dict = {}
     if "label" in body or creating:
         out["label"] = _clean_text(body.get("label", ""), "label", TENANT_LABEL_MAX) or "Untitled"
     if "client_id" in body or creating:
-        cid = _clean_text(body.get("client_id", ""), "client_id", 128)
-        if not _CLIENT_ID_RE.fullmatch(cid):
-            raise HTTPException(status_code=422, detail="client_id (Application Key) must be 8 to 128 characters: letters, digits, . _ -")
-        out["client_id"] = cid
+        raw = body.get("client_id")
+        cid = _clean_text("" if raw is None and creating else raw, "client_id", 128)
+        if cid:
+            if not _CLIENT_ID_RE.fullmatch(cid):
+                raise HTTPException(status_code=422, detail="client_id (Application ID) must be 8 to 128 characters: letters, digits, . _ -")
+            out["client_id"] = cid
+        elif creating:
+            out["client_id"] = ""
+        elif current_client_id:
+            raise HTTPException(status_code=422, detail="client_id (Application ID) cannot be cleared once set")
     if "deployment_id" in body:
         did = _clean_text(body.get("deployment_id") or "", "deployment_id", 128)
         if did and not _DEPLOYMENT_ID_RE.fullmatch(did):
@@ -1906,7 +1928,7 @@ async def api_update_tenant(request: Request, tid: str, principal: str = Depends
     tenant = await owned_tenant(principal, tid)
     if tenant.get("builtin"):
         raise HTTPException(status_code=400, detail="The built-in local tenant is edited in Settings")
-    tenant.update(validate_tenant_input(await _read_json(request), creating=False))
+    tenant.update(validate_tenant_input(await _read_json(request), creating=False, current_client_id=tenant.get("client_id", "")))
     await store.put_tenant(tenant)
     return await _tenant_view(tenant)
 

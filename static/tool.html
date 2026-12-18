@@ -836,8 +836,8 @@ function getLtiErrorHint(errorMsg, payload) {
   var hints = [
     {
       match: /invalid audience/i,
-      what: 'The JWT <code>aud</code> claim sent by Blackboard is <strong><code>' + esc(aud || '(not found in token)') + '</code></strong>, but your Settings have a different (or empty) Application Key.',
-      fix: 'Go to the <strong>BB LTI Inspector → Settings</strong> and paste <strong><code>' + esc(aud || '(see aud claim above)') + '</code></strong> into the Application Key field, then save.'
+      what: 'The JWT <code>aud</code> claim sent by Blackboard is <strong><code>' + esc(aud || '(not found in token)') + '</code></strong>, but your Settings have a different (or empty) Application ID.',
+      fix: 'Go to the <strong>BB LTI Inspector → Settings</strong> and paste <strong><code>' + esc(aud || '(see aud claim above)') + '</code></strong> into the Application ID field, then save.'
     },
     {
       match: /cannot fetch.*jwks|check jwks url/i,
