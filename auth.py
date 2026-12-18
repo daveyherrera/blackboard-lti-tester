@@ -19,7 +19,7 @@ from typing import Optional
 
 import httpx
 import jwt
-from fastapi import Request
+from fastapi import HTTPException, Request
 from jwt import PyJWK
 from jwt.exceptions import PyJWTError
 
@@ -98,17 +98,19 @@ async def verify_cognito_id_token(token: str) -> Optional[dict]:
     return claims
 
 
-async def has_tester_access(principal_claims: dict) -> bool:
-    """Whether this signed-in user may use the tester.
+TESTER_GROUPS = ("lti_tester", "super_admin")
 
-    TODO(phase 4): check the "LTI tester" access flag in the admin platform. Until then every
-    valid admin-pool user passes.
-    """
-    return True
+
+async def has_tester_access(principal_claims: dict) -> bool:
+    """True only when the verified ID token's `cognito:groups` is a list holding lti_tester or super_admin.
+    Anything else (no claim, a string, other groups such as `service:foo`) is False."""
+    groups = principal_claims.get("cognito:groups")
+    return isinstance(groups, list) and any(isinstance(g, str) and g in TESTER_GROUPS for g in groups)
 
 
 async def get_principal(request: Request) -> Optional[str]:
-    """The caller's principal id, or None (the route answers 401)."""
+    """The caller's principal id, or None (the route answers 401).
+    A valid token without tester access raises 403."""
     state = request.app.state
     if getattr(state, "mode", "local") != "hosted":
         check = getattr(state, "dashboard_check", None)
@@ -120,7 +122,9 @@ async def get_principal(request: Request) -> Optional[str]:
     if scheme.lower() != "bearer":
         return None
     claims = await verify_cognito_id_token(token.strip())
-    if claims is None or not await has_tester_access(claims):
+    if claims is None:
         return None
+    if not await has_tester_access(claims):
+        raise HTTPException(status_code=403, detail="LTI tester access is not enabled for your account")
     request.state.principal_claims = claims   # email is for display only
     return claims["sub"]

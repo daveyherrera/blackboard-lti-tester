@@ -25,6 +25,7 @@ def _jwk(key, kid=KID):
 def _token(**over):
     now = int(time.time())
     claims = {"iss": ISS, "aud": AUD, "sub": "user-sub-1", "email": "a@example.com", "token_use": "id",
+              "cognito:groups": ["lti_tester"],
               "iat": now, "exp": now + 600}
     claims.update(over)
     claims = {k: v for k, v in claims.items() if v is not None}
@@ -90,7 +91,8 @@ def test_missing_or_malformed_header_is_401(client):
 
 def test_alg_none_and_hs256_rejected(client):
     now = int(time.time())
-    claims = {"iss": ISS, "aud": AUD, "sub": "s", "email": "a@b.c", "token_use": "id", "iat": now, "exp": now + 600}
+    claims = {"iss": ISS, "aud": AUD, "sub": "s", "email": "a@b.c", "token_use": "id", "iat": now, "exp": now + 600,
+              "cognito:groups": ["lti_tester"]}
     none_tok = jwt.encode(claims, None, algorithm="none", headers={"kid": KID})
     assert _get(client, none_tok).status_code == 401
     # HS256 signed with the public key bytes as the secret (the classic confusion attack)
@@ -106,14 +108,16 @@ def test_alg_none_and_hs256_rejected(client):
 
 def test_wrong_signing_key_is_401(client):
     now = int(time.time())
-    claims = {"iss": ISS, "aud": AUD, "sub": "s", "email": "a@b.c", "token_use": "id", "iat": now, "exp": now + 600}
+    claims = {"iss": ISS, "aud": AUD, "sub": "s", "email": "a@b.c", "token_use": "id", "iat": now, "exp": now + 600,
+              "cognito:groups": ["lti_tester"]}
     forged = jwt.encode(claims, OTHER, algorithm="RS256", headers={"kid": KID})
     assert _get(client, forged).status_code == 401
 
 
 def test_unknown_kid_refetch_is_limited_to_once_a_minute(client):
     now = int(time.time())
-    claims = {"iss": ISS, "aud": AUD, "sub": "s", "email": "a@b.c", "token_use": "id", "iat": now, "exp": now + 600}
+    claims = {"iss": ISS, "aud": AUD, "sub": "s", "email": "a@b.c", "token_use": "id", "iat": now, "exp": now + 600,
+              "cognito:groups": ["lti_tester"]}
     bad = jwt.encode(claims, KEY, algorithm="RS256", headers={"kid": "unknown"})
     for _ in range(5):
         assert _get(client, bad).status_code == 401
@@ -159,3 +163,31 @@ def test_cors_preflight_allows_x_admin_authorization(client):
         "Origin": "https://admin-test.partners.blackboard.com", "Access-Control-Request-Method": "GET",
         "Access-Control-Request-Headers": "x-admin-authorization"})
     assert r.status_code == 200 and "x-admin-authorization" in r.headers["access-control-allow-headers"].lower()
+
+
+@pytest.mark.parametrize("groups,expected", [
+    (None, 403),
+    ([], 403),
+    (["lti_tester"], 200),
+    (["super_admin"], 200),
+    (["other", "lti_tester"], 200),
+    (["service:foo"], 403),
+    ("lti_tester", 403),
+    ("super_admin", 403),
+])
+def test_tester_access_by_group(client, groups, expected):
+    r = _get(client, _token(**{"cognito:groups": groups}))
+    assert r.status_code == expected
+    if expected == 403:
+        assert "not enabled" in r.json()["detail"]
+
+
+def test_every_tenant_route_needs_access_but_missing_token_stays_401(client):
+    no_access = {"Authorization": f"Bearer {_token(**{'cognito:groups': None})}"}
+    for method, path in [("get", "/api/tenants"), ("post", "/api/tenants"), ("get", "/api/tenants/x"),
+                         ("put", "/api/tenants/x"), ("delete", "/api/tenants/x"), ("get", "/api/tenants/x/status"),
+                         ("get", "/api/tenants/x/launches"), ("delete", "/api/tenants/x/launches"),
+                         ("get", "/api/tenants/x/launches/y"), ("get", "/api/tenants/x/exchanges"),
+                         ("delete", "/api/tenants/x/exchanges"), ("get", "/api/tenants/x/exchanges/y")]:
+        assert getattr(client, method)(path, headers=no_access).status_code == 403, (method, path)
+        assert getattr(client, method)(path).status_code == 401, (method, path)
